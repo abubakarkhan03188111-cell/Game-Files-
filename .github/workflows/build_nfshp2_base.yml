@@ -174,7 +174,9 @@ jobs:
                   "Compression Level: Store (Level 0) + Auto-Sign ON -> OK.\n"
               )
 
-          # 2. Patch NFSIISE C/C++ source so it reads NFSIISE_DATA_DIR env var first (fallback to /sdcard/NFSIISE)
+          # 2. Patch NFSIISE C/C++ source:
+          #    a) Fix cpu_set_t / CPU_ZERO / CPU_SET / sched_setaffinity on Android NDK
+          #    b) Read NFSIISE_DATA_DIR env var first (fallback to /sdcard/NFSIISE)
           src_dir = os.path.join(repo_root, "src")
           sdl_skip = os.path.abspath(os.path.join(repo_root, "src/Android/app/jni/SDL"))
           patched_c = 0
@@ -191,6 +193,18 @@ jobs:
 
                   orig_code = code
                   needs_stdlib = False
+
+                  if any(tok in code for tok in ("cpu_set_t", "CPU_ZERO", "CPU_SET", "sched_setaffinity")):
+                      sched_hdr = (
+                          "#ifndef _GNU_SOURCE\n"
+                          "#define _GNU_SOURCE\n"
+                          "#endif\n"
+                          "#include <sched.h>\n"
+                      )
+                      if "#include <sched.h>" not in code:
+                          code = sched_hdr + code
+                      elif "_GNU_SOURCE" not in code:
+                          code = "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n" + code
 
                   if '"/sdcard/NFSIISE"' in code or '"/storage/emulated/0/NFSIISE"' in code:
                       code = code.replace(
@@ -229,7 +243,7 @@ jobs:
                       with open(fpath, "w", encoding="utf-8") as f:
                           f.write(code)
                       patched_c += 1
-                      print("Patched native data path in:", fpath)
+                      print("Patched native C/C++ file:", fpath)
 
           print("Total C/C++ files patched:", patched_c)
 
