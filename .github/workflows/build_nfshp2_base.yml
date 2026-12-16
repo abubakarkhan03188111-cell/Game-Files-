@@ -11,7 +11,6 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      GRADLE_OPTS: "-Xmx5g -Dorg.gradle.jvmargs=-Xmx5g"
 
     steps:
       - name: 1. Checkout Repository
@@ -23,38 +22,27 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: 3. Install Required Linux Tools
+      - name: 3. Install Required Tools & Apktool
         run: |
           sudo apt-get update -y
           sudo apt-get install -y jq zip unzip curl python3
+          mkdir -p tmp_dl
 
-      - name: 4. Accept Android SDK Licenses
-        run: |
-          SDKMGR=$(find "$ANDROID_HOME" -name "sdkmanager" 2>/dev/null | head -n 1)
-          if [ -n "$SDKMGR" ]; then
-            yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+          APKTOOL_URL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/iBotPeaches/Apktool/releases/latest" \
+            | jq -r '.assets[] | select(.name | endswith(".jar")) | .browser_download_url' | head -n 1)
+          if [ -z "$APKTOOL_URL" ]; then
+            APKTOOL_URL="https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar"
           fi
+          echo "Downloading Apktool: $APKTOOL_URL"
+          curl -fL "$APKTOOL_URL" -o tmp_dl/apktool.jar
+          java -jar tmp_dl/apktool.jar --version
 
-      - name: 5. Clone Winlator Open-Source Engine
+      - name: 4. Download Official Winlator APK (All Drivers + Wine + Box86)
         run: |
-          git clone --depth 1 https://github.com/brunodev85/winlator.git winlator-src
-
-      - name: 6. Pull Matching Drivers, Wine, Box86 & imagefs Assets
-        run: |
-          mkdir -p tmp_dl winlator-src/app/src/main/assets/game winlator-src/app/src/main/assets/patches winlator-src/app/src/main/assets/controls
-
-          VER=$(grep -oP 'versionName\s+["'\'']\K[0-9]+\.[0-9]+' winlator-src/app/build.gradle | head -n 1 || echo "7.1")
-          echo "Detected Winlator Source Version: $VER"
-
           APK_URL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
             "https://api.github.com/repos/brunodev85/winlator/releases?per_page=30" \
-            | jq -r --arg v "$VER" '[.[] | select(.tag_name | contains($v)) | .assets[] | select(.name | endswith(".apk")) | .browser_download_url][0] // empty')
-
-          if [ -z "$APK_URL" ]; then
-            APK_URL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
-              "https://api.github.com/repos/brunodev85/winlator/releases?per_page=30" \
-              | jq -r '[.[] | select(.tag_name | test("7\\.1")) | .assets[] | select(.name | endswith(".apk")) | .browser_download_url][0] // empty')
-          fi
+            | jq -r '[.[] | select(.tag_name | test("7\\.1")) | .assets[] | select(.name | endswith(".apk")) | .browser_download_url][0] // empty')
 
           if [ -z "$APK_URL" ]; then
             APK_URL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
@@ -63,88 +51,124 @@ jobs:
           fi
 
           if [ -z "$APK_URL" ]; then
-            echo "ERROR: Official Winlator release APK download link nahi mila."
+            echo "ERROR: Official Winlator APK download link nahi mila."
             exit 1
           fi
 
-          echo "Downloading matching runtime assets from: $APK_URL"
+          echo "Downloading Official Winlator APK: $APK_URL"
           curl -fL "$APK_URL" -o tmp_dl/winlator_official.apk
-          unzip -oq tmp_dl/winlator_official.apk "assets/*" -d tmp_dl/official_unpack
-          cp -rn tmp_dl/official_unpack/assets/* winlator-src/app/src/main/assets/
+          ls -lh tmp_dl/winlator_official.apk
 
-      - name: 7. Download DirectX 8-to-9 (d3d8to9) & NFSHP2 Widescreen Fix
+      - name: 5. Download DirectX 8-to-9 (d3d8to9) & NFSHP2 Widescreen Fix
         run: |
+          mkdir -p tmp_dl/patches
           D3D8_URL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
             "https://api.github.com/repos/crosire/d3d8to9/releases/latest" \
             | jq -r '.assets[] | select(.name == "d3d8.dll") | .browser_download_url' | head -n 1)
           if [ -n "$D3D8_URL" ]; then
-            curl -fL "$D3D8_URL" -o winlator-src/app/src/main/assets/patches/d3d8.dll
+            curl -fL "$D3D8_URL" -o tmp_dl/patches/d3d8.dll
             echo "Downloaded d3d8.dll"
-          else
-            echo "WARNING: d3d8.dll download skipped."
           fi
 
           WS_URL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
             "https://api.github.com/repos/ThirteenAG/WidescreenFixesPack/releases/tags/nfshp2" \
             | jq -r '.assets[] | select(.name | endswith(".zip")) | .browser_download_url' | head -n 1)
           if [ -n "$WS_URL" ]; then
-            curl -fL "$WS_URL" -o winlator-src/app/src/main/assets/patches/widescreen.zip
+            curl -fL "$WS_URL" -o tmp_dl/patches/widescreen.zip
             echo "Downloaded NFSHP2 Widescreen Fix"
-          else
-            echo "WARNING: Widescreen Fix download skipped."
           fi
 
-          cat << 'TXT' > winlator-src/app/src/main/assets/game/PUT_NFS_ZIP_HERE.txt
+      - name: 6. Unpack Official APK (No-Res Mode) & Inject Game Folder + Patches
+        run: |
+          java -Xmx3g -jar tmp_dl/apktool.jar d -r -f -o apk_work tmp_dl/winlator_official.apk
+          mkdir -p apk_work/assets/game apk_work/assets/patches apk_work/assets/controls
+
+          [ -f tmp_dl/patches/d3d8.dll ] && cp -f tmp_dl/patches/d3d8.dll apk_work/assets/patches/
+          [ -f tmp_dl/patches/widescreen.zip ] && cp -f tmp_dl/patches/widescreen.zip apk_work/assets/patches/
+
+          cat << 'TXT' > apk_work/assets/game/PUT_NFS_ZIP_HERE.txt
           MT Manager mein yeh APK kholein (View).
           Is 'assets/game/' folder ke andar apni NFS Hot Pursuit 2 PC game ki .zip file ADD karein.
           Compression Level: Store (Level 0) select karein aur Auto-Sign tick karke OK daba dein.
           TXT
 
-      - name: 8. Inject Auto-GPU, Auto-Boot, Game Extractor & Advance NFS Controls
+      - name: 7. Inspect APK Smali, Generate Java Auto-Boot Engine & Advance NFS Controls
         run: |
           python3 - << 'PYEOF'
           import os, re, json
-          import xml.etree.ElementTree as ET
 
-          src_root = "winlator-src/app/src/main"
-          java_root = os.path.join(src_root, "java")
-          manifest_path = os.path.join(src_root, "AndroidManifest.xml")
-          gradle_path = "winlator-src/app/build.gradle"
-          custom_java_dir = os.path.join(java_root, "com/winlator/nfshp2")
-          controls_dir = os.path.join(src_root, "assets/controls")
-          os.makedirs(custom_java_dir, exist_ok=True)
-          os.makedirs(controls_dir, exist_ok=True)
+          apk_work = "apk_work"
+          java_out_dir = "custom_java/com/winlator/nfshp2"
+          os.makedirs(java_out_dir, exist_ok=True)
 
-          # Helper: find exact Java file and package name inside cloned Winlator source
-          def find_class_info(class_name):
-              target = class_name + ".java"
-              for root, _, files in os.walk(java_root):
-                  if target in files:
-                      fpath = os.path.join(root, target)
-                      with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
-                          content = f.read()
-                      m = re.search(r'^\s*package\s+([\w\.]+)\s*;', content, re.MULTILINE)
-                      pkg = m.group(1) if m else "com.winlator"
-                      return fpath, f"{pkg}.{class_name}", content
-              return None, f"com.winlator.{class_name}", ""
+          # 1. Discover exact classes inside the unpacked APK's smali directories
+          smali_dirs = [os.path.join(apk_work, d) for d in os.listdir(apk_work)
+                        if d.startswith("smali") and os.path.isdir(os.path.join(apk_work, d))]
+          if not smali_dirs:
+              raise RuntimeError("APK ke andar koi smali folder nahi mila!")
 
-          main_path, main_fqcn, main_code = find_class_info("MainActivity")
-          _, imgfs_fqcn, _ = find_class_info("ImageFs")
-          _, cmgr_fqcn, _ = find_class_info("ContainerManager")
-          _, xserver_fqcn, _ = find_class_info("XServerDisplayActivity")
-          _, ctrl_el_fqcn, ctrl_el_code = find_class_info("ControlElement")
+          def find_smali_class(simple_name):
+              target = simple_name + ".smali"
+              for sdir in smali_dirs:
+                  for root, _, files in os.walk(sdir):
+                      if target in files:
+                          fpath = os.path.join(root, target)
+                          with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                              content = f.read()
+                          m = re.search(r'^\.class\s+.*?\s+L([^;]+);', content, re.MULTILINE)
+                          if m:
+                              fqcn = m.group(1).replace("/", ".")
+                              return fpath, fqcn, content
+              return None, None, ""
 
-          print("Discovered classes:")
-          print("  MainActivity:", main_fqcn)
+          main_path, main_fqcn, main_smali = find_smali_class("MainActivity")
+          _, imgfs_fqcn, _ = find_smali_class("ImageFs")
+          _, cmgr_fqcn, _ = find_smali_class("ContainerManager")
+          _, xserver_fqcn, _ = find_smali_class("XServerDisplayActivity")
+          _, ctrl_el_fqcn, ctrl_el_smali = find_smali_class("ControlElement")
+          _, profile_fqcn, profile_smali = find_smali_class("ControlsProfile")
+
+          print("Verified APK classes:")
+          print("  MainActivity:", main_fqcn, "->", main_path)
           print("  ImageFs:", imgfs_fqcn)
           print("  ContainerManager:", cmgr_fqcn)
           print("  XServerDisplayActivity:", xserver_fqcn)
 
-          # 1. Inspect ControlElement.java to verify exact JSON schema (normalized vs pixel, text key)
+          if not main_path or not imgfs_fqcn or not cmgr_fqcn or not xserver_fqcn:
+              raise RuntimeError("Winlator core classes APK mein nahi mili!")
+
+          # 2. Detect exact controls profile filename prefix & JSON format from APK itself
+          profile_prefix = "controls-"
+          if profile_smali and '"profile-' in profile_smali and '"controls-' not in profile_smali:
+              profile_prefix = "profile-"
+          profile_filename = profile_prefix + "99.icp"
+
           uses_norm_xy = True
-          if ctrl_el_code and re.search(r'getInt\s*\(\s*"x"\s*\)', ctrl_el_code):
-              uses_norm_xy = False
-          text_key = "customText" if (ctrl_el_code and '"customText"' in ctrl_el_code) else "text"
+          text_key = "text"
+          sample_icp = None
+          for root, _, files in os.walk(os.path.join(apk_work, "assets")):
+              for fn in files:
+                  if fn.endswith(".icp"):
+                      sample_icp = os.path.join(root, fn)
+                      break
+              if sample_icp:
+                  break
+
+          if sample_icp:
+              try:
+                  with open(sample_icp, "r", encoding="utf-8") as f:
+                      sample_data = json.load(f)
+                  els = sample_data.get("elements", [])
+                  if els and isinstance(els[0].get("x"), int) and els[0].get("x") > 2:
+                      uses_norm_xy = False
+                  if els and "customText" in els[0]:
+                      text_key = "customText"
+                  print(f"Matched built-in ICP schema from {sample_icp}: norm_xy={uses_norm_xy}, text_key={text_key}")
+              except Exception as e:
+                  print("Sample ICP inspect note:", e)
+          elif ctrl_el_smali:
+              if '"customText"' in ctrl_el_smali:
+                  text_key = "customText"
 
           def make_btn(shape, key, scale, nx, ny, label):
               x_val = round(nx, 4) if uses_norm_xy else int(nx * 1280)
@@ -159,36 +183,32 @@ jobs:
                   text_key: label
               }
 
-          # Advance NFS Hot Pursuit 2 Racing Controls Layout (Ergonomic multi-touch layout)
+          # Advance NFS Hot Pursuit 2 Racing Controls Layout
           nfs_controls = {
               "id": 99,
               "name": "NFS Hot Pursuit 2 - Advance",
               "cursorSpeed": 1.0,
               "elements": [
-                  # Left thumb steering cluster
                   make_btn("ROUND_RECT", "KEY_LEFT",  1.50, 0.09, 0.78, "<"),
                   make_btn("ROUND_RECT", "KEY_RIGHT", 1.50, 0.23, 0.78, ">"),
-                  # Left vision & pursuit cluster
                   make_btn("CIRCLE",     "KEY_C",     0.90, 0.07, 0.24, "CAM"),
                   make_btn("CIRCLE",     "KEY_B",     0.90, 0.07, 0.43, "REAR"),
                   make_btn("CIRCLE",     "KEY_H",     0.85, 0.17, 0.43, "SIREN"),
-                  # Right thumb pedals & drift cluster
                   make_btn("ROUND_RECT", "KEY_UP",    1.65, 0.91, 0.75, "GAS"),
                   make_btn("ROUND_RECT", "KEY_DOWN",  1.40, 0.77, 0.80, "BRK"),
                   make_btn("CIRCLE",     "KEY_SPACE", 1.20, 0.91, 0.48, "DRIFT"),
-                  # Right manual shift, reset & menu confirm
                   make_btn("CIRCLE",     "KEY_R",     0.90, 0.93, 0.23, "RST"),
                   make_btn("CIRCLE",     "KEY_A",     0.85, 0.80, 0.56, "SHFT+"),
                   make_btn("CIRCLE",     "KEY_Z",     0.85, 0.80, 0.36, "SHFT-"),
                   make_btn("CIRCLE",     "KEY_ENTER", 0.85, 0.65, 0.82, "OK"),
-                  # Top center pause button
                   make_btn("ROUND_RECT", "KEY_ESC",   0.85, 0.50, 0.09, "PAUSE")
               ]
           }
-          with open(os.path.join(controls_dir, "profile-99.icp"), "w", encoding="utf-8") as f:
+          with open(os.path.join(apk_work, "assets/controls", profile_filename), "w", encoding="utf-8") as f:
               json.dump(nfs_controls, f, indent=2)
+          print("Wrote Advance NFS controls:", profile_filename)
 
-          # 2. Write GpuAutoConfig.java (Adreno 600+ -> Turnip+DXVK | Mali/Exynos/Adreno 5xx -> VirGL+WineD3D + Self-Healing Watchdog)
+          # 3. Generate GpuAutoConfig.java
           gpu_java = r'''package com.winlator.nfshp2;
 
           import android.content.Context;
@@ -233,7 +253,6 @@ jobs:
                   boolean forceVirgl = ext != null && new File(ext, "force_virgl.txt").exists();
                   boolean safeMode = prefs.getBoolean(KEY_SAFE_MODE, false);
 
-                  // Self-healing: agar Turnip 25 sec ke andar crash hokar user ne app dobara kholi toh VirGL par shift ho jaye
                   long lastTurnip = prefs.getLong(KEY_LAST_TURNIP_MS, 0L);
                   long now = System.currentTimeMillis();
                   if (!safeMode && lastTurnip > 0L && (now - lastTurnip) > 1500L && (now - lastTurnip) < QUICK_CRASH_WINDOW_MS) {
@@ -295,10 +314,10 @@ jobs:
               }
           }
           '''
-          with open(os.path.join(custom_java_dir, "GpuAutoConfig.java"), "w", encoding="utf-8") as f:
+          with open(os.path.join(java_out_dir, "GpuAutoConfig.java"), "w", encoding="utf-8") as f:
               f.write(gpu_java)
 
-          # 3. Write GameSourceExtractor.java (Scans assets/game/*.zip -> extracts into drive_c/NFSHP2 + applies patches)
+          # 4. Generate GameSourceExtractor.java
           ext_java = r'''package com.winlator.nfshp2;
 
           import android.content.Context;
@@ -311,6 +330,7 @@ jobs:
           public final class GameSourceExtractor {
               private static final String GAME_ASSET_DIR = "game";
               private static final String MARKER = ".nfshp2_ready";
+              private static final String PROFILE_FILE = "__PROFILE_FILE__";
               private static final long MIN_FREE_BYTES = 800L * 1024L * 1024L;
 
               public interface ProgressListener {
@@ -334,8 +354,7 @@ jobs:
                   try {
                       File profilesDir = new File(ctx.getFilesDir(), "profiles");
                       if (!profilesDir.exists()) profilesDir.mkdirs();
-                      File out = new File(profilesDir, "profile-99.icp");
-                      copyAsset(ctx, "controls/profile-99.icp", out);
+                      copyAsset(ctx, "controls/" + PROFILE_FILE, new File(profilesDir, PROFILE_FILE));
                   } catch (Throwable ignored) {}
               }
 
@@ -350,33 +369,56 @@ jobs:
 
                   String zipAssetPath = findGameZipAsset(ctx);
                   if (zipAssetPath == null) {
-                      throw new IOException("assets/game/ mein koi .zip file nahi mili. MT Manager se apni NFS .zip daal kar sign karein.");
+                      throw new IOException("assets/game/ mein koi .zip file nahi mili.");
                   }
 
+                  File parentDir = targetNfsDir.getParentFile();
+                  if (parentDir != null && !parentDir.exists()) parentDir.mkdirs();
+
+                  File stageDir = new File(parentDir, "NFSHP2_STAGE");
+                  if (stageDir.exists()) deleteRec(stageDir);
                   if (targetNfsDir.exists()) deleteRec(targetNfsDir);
-                  if (!targetNfsDir.mkdirs()) throw new IOException("Game directory create nahi hui.");
-                  if (targetNfsDir.getUsableSpace() < MIN_FREE_BYTES) {
+                  if (!stageDir.mkdirs()) throw new IOException("Temp extract folder create nahi hua.");
+
+                  if (stageDir.getUsableSpace() < MIN_FREE_BYTES) {
+                      deleteRec(stageDir);
                       throw new IOException("Kam az kam 800 MB free internal storage chahiye.");
                   }
 
                   long total = getAssetLen(ctx, zipAssetPath);
                   if (listener != null) listener.onProgress(1, "Extracting NFS Hot Pursuit 2...");
-                  extractZipStream(ctx.getAssets().open(zipAssetPath), targetNfsDir, total, listener);
+                  extractZipStream(ctx.getAssets().open(zipAssetPath), stageDir, total, listener);
 
-                  File exeFile = findFileIgnoreCase(targetNfsDir, "nfshp2.exe");
+                  File exeFile = findFileIgnoreCase(stageDir, "nfshp2.exe");
                   if (exeFile == null) {
-                      deleteRec(targetNfsDir);
+                      deleteRec(stageDir);
                       throw new IOException("Aapki .zip file ke andar nfshp2.exe nahi mili.");
                   }
 
+                  // Flatten nested folder cleanly so game always sits at C:\NFSHP2\nfshp2.exe
                   File exeDir = exeFile.getParentFile();
-                  if (listener != null) listener.onProgress(96, "Installing DirectX 8 & Widescreen Fix...");
+                  String exeName = exeFile.getName();
+                  if (exeDir.renameTo(targetNfsDir)) {
+                      if (stageDir.exists()) deleteRec(stageDir);
+                      exeFile = new File(targetNfsDir, exeName);
+                      exeDir = targetNfsDir;
+                  } else {
+                      targetNfsDir = stageDir;
+                  }
+
+                  // Normalize executable filename to lowercase nfshp2.exe if needed
+                  File stdExe = new File(exeDir, "nfshp2.exe");
+                  if (!exeFile.getName().equals("nfshp2.exe")) {
+                      if (exeFile.renameTo(stdExe)) exeFile = stdExe;
+                  }
+
+                  if (listener != null) listener.onProgress(96, "Applying DirectX 8 & Widescreen Fix...");
                   copyAsset(ctx, "patches/d3d8.dll", new File(exeDir, "d3d8.dll"));
                   try (InputStream ws = ctx.getAssets().open("patches/widescreen.zip")) {
                       extractZipStream(ws, exeDir, -1L, null);
                   } catch (IOException ignored) {}
 
-                  marker.createNewFile();
+                  new File(exeDir, MARKER).createNewFile();
                   if (listener != null) listener.onProgress(100, "Launching Game...");
                   return exeFile;
               }
@@ -458,19 +500,28 @@ jobs:
                   f.delete();
               }
           }
-          '''
-          with open(os.path.join(custom_java_dir, "GameSourceExtractor.java"), "w", encoding="utf-8") as f:
+          '''.replace("__PROFILE_FILE__", profile_filename)
+          with open(os.path.join(java_out_dir, "GameSourceExtractor.java"), "w", encoding="utf-8") as f:
               f.write(ext_java)
 
-          # 4. Write NFSHP2AutoBoot.java (Safe reflection bridge -> waits for ImageFs -> creates Container -> extracts into drive_c/NFSHP2 -> boots XServerDisplayActivity)
+          # 5. Generate NFSHP2AutoBoot.java (Full-screen NFS HUD overlay + auto GPU + auto container + direct XServer boot)
           autoboot_java = r'''package com.winlator.nfshp2;
 
           import android.app.Activity;
-          import android.app.ProgressDialog;
+          import android.app.AlertDialog;
+          import android.app.Dialog;
           import android.content.Context;
           import android.content.Intent;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
           import android.os.Handler;
           import android.os.Looper;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.LinearLayout;
+          import android.widget.ProgressBar;
+          import android.widget.TextView;
           import android.widget.Toast;
           import org.json.JSONObject;
           import java.io.File;
@@ -480,39 +531,59 @@ jobs:
           import java.util.List;
           import java.util.concurrent.CountDownLatch;
           import java.util.concurrent.TimeUnit;
+          import java.util.concurrent.atomic.AtomicBoolean;
           import java.util.concurrent.atomic.AtomicReference;
 
           public final class NFSHP2AutoBoot {
               private static final String IMGFS_CLS = "__IMGFS_CLS__";
               private static final String CMGR_CLS = "__CMGR_CLS__";
               private static final String XSERVER_CLS = "__XSERVER_CLS__";
-              private static volatile boolean running = false;
+              private static final AtomicBoolean running = new AtomicBoolean(false);
 
-              public static void attach(final Activity mainActivity) {
-                  Intent in = mainActivity.getIntent();
-                  if (in == null || !in.getBooleanExtra("nfshp2_autoboot", false)) return;
-                  if (running) return;
-                  running = true;
-
-                  new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                      new Thread(() -> runAutoBootPipeline(mainActivity)).start();
-                  }, 1200);
+              private static final class HudHolder {
+                  Dialog dialog;
+                  TextView statusView;
+                  ProgressBar progressBar;
               }
 
-              private static void runAutoBootPipeline(final Activity activity) {
+              public static void attach(final Activity mainActivity) {
+                  if (!running.compareAndSet(false, true)) return;
+
                   final Handler main = new Handler(Looper.getMainLooper());
-                  final AtomicReference<ProgressDialog> dlgRef = new AtomicReference<>();
+                  main.postDelayed(() -> {
+                      if (mainActivity.isFinishing()) {
+                          running.set(false);
+                          return;
+                      }
 
+                      GameSourceExtractor.installNfsControls(mainActivity);
+                      final GpuAutoConfig.DriverConfig cfg = GpuAutoConfig.resolveConfig(mainActivity);
+                      String zipAsset = GameSourceExtractor.findGameZipAsset(mainActivity);
+
+                      if (zipAsset == null) {
+                          running.set(false);
+                          new AlertDialog.Builder(mainActivity)
+                                  .setTitle("NFS HP2 Base APK Ready")
+                                  .setMessage("GPU Detected: " + cfg.detectedGpu +
+                                          "\nAuto Driver: " + cfg.graphicsDriver.toUpperCase() + " + " + cfg.dxWrapper.toUpperCase() +
+                                          "\n\nGame merge karne ke liye:\n1. MT Manager mein yeh APK kholein (View)\n2. assets/game/ folder mein apni NFS .zip ADD karein (Store / Level 0)\n3. Auto-Sign par tick karke install karein.")
+                                  .setPositiveButton("OK", null)
+                                  .show();
+                          return;
+                      }
+
+                      new Thread(() -> runAutoBootPipeline(mainActivity, cfg, main)).start();
+                  }, 1000);
+              }
+
+              private static void runAutoBootPipeline(final Activity activity, final GpuAutoConfig.DriverConfig cfg, final Handler main) {
+                  final AtomicReference<HudHolder> hudRef = new AtomicReference<>();
                   try {
-                      GameSourceExtractor.installNfsControls(activity);
-                      final GpuAutoConfig.DriverConfig cfg = GpuAutoConfig.resolveConfig(activity);
-
-                      // Step 1: Wait until Winlator finishes installing imagefs.txz (first launch only)
+                      // Wait for Winlator first-run imagefs installation if not yet installed
                       waitForImageFsReady(activity);
 
-                      showOrUpdateDialog(main, activity, dlgRef, "Configuring " + cfg.graphicsDriver.toUpperCase() + " Engine...");
+                      updateHud(main, activity, hudRef, cfg, 5, "Configuring " + cfg.graphicsDriver.toUpperCase() + " + " + cfg.dxWrapper.toUpperCase() + "...");
 
-                      // Step 2: Obtain or create Container #1 via reflection
                       Object container = getOrCreateContainer(activity, cfg);
                       if (container == null) {
                           throw new RuntimeException("Container initialize nahi ho saka.");
@@ -523,19 +594,16 @@ jobs:
                       File driveC = new File(containerRoot, ".wine/drive_c");
                       if (!driveC.exists()) driveC.mkdirs();
 
-                      // Step 3: Extract assets/game/*.zip directly into drive_c/NFSHP2
                       File nfsTargetDir = new File(driveC, "NFSHP2");
                       File exeFile = GameSourceExtractor.ensureExtractedInto(activity, nfsTargetDir, (pct, msg) -> {
-                          showOrUpdateDialog(main, activity, dlgRef, msg);
+                          updateHud(main, activity, hudRef, cfg, pct, msg);
                       });
 
-                      // Step 4: Write NFSHP2.desktop shortcut with Advance NFS controls + auto GPU driver
                       File desktopFile = writeDesktopShortcut(containerRoot, driveC, exeFile, containerId, cfg);
 
-                      dismissDialog(main, dlgRef);
+                      dismissHud(main, hudRef);
                       GpuAutoConfig.markGameLaunch(activity, cfg);
 
-                      // Step 5: Boot directly into XServerDisplayActivity (original game screen)
                       final Class<?> xserverCls = Class.forName(XSERVER_CLS);
                       main.post(() -> {
                           try {
@@ -547,18 +615,18 @@ jobs:
                           } catch (Throwable t) {
                               Toast.makeText(activity, "Game launch error: " + t.getMessage(), Toast.LENGTH_LONG).show();
                           } finally {
-                              running = false;
+                              running.set(false);
                           }
                       });
                   } catch (final Throwable t) {
-                      dismissDialog(main, dlgRef);
-                      running = false;
-                      main.post(() -> Toast.makeText(activity, "NFS Boot: " + t.getMessage(), Toast.LENGTH_LONG).show());
+                      dismissHud(main, hudRef);
+                      running.set(false);
+                      main.post(() -> Toast.makeText(activity, "NFS Boot Error: " + t.getMessage(), Toast.LENGTH_LONG).show());
                   }
               }
 
               private static void waitForImageFsReady(Context ctx) throws InterruptedException {
-                  long deadline = System.currentTimeMillis() + 240000L; // max 4 min on slow phones
+                  long deadline = System.currentTimeMillis() + 240000L;
                   while (System.currentTimeMillis() < deadline) {
                       try {
                           Class<?> imgCls = Class.forName(IMGFS_CLS);
@@ -566,8 +634,7 @@ jobs:
                           Object imgFs = findM.invoke(null, ctx);
                           if (imgFs != null) {
                               Method isInst = imgCls.getMethod("isInstalled");
-                              Boolean ok = (Boolean) isInst.invoke(imgFs);
-                              if (Boolean.TRUE.equals(ok)) {
+                              if (Boolean.TRUE.equals(isInst.invoke(imgFs))) {
                                   Thread.sleep(600);
                                   return;
                               }
@@ -590,9 +657,7 @@ jobs:
 
                   Method getContainers = mgrCls.getMethod("getContainers");
                   List<?> list = (List<?>) getContainers.invoke(mgr);
-                  if (list != null && !list.isEmpty()) {
-                      return list.get(0);
-                  }
+                  if (list != null && !list.isEmpty()) return list.get(0);
 
                   JSONObject data = new JSONObject();
                   data.put("name", "NFS Hot Pursuit 2");
@@ -607,7 +672,6 @@ jobs:
                   data.put("box64Preset", "PERFORMANCE");
                   data.put("showFPS", false);
 
-                  // Try direct createContainer(JSONObject) first (private or public)
                   try {
                       Method createSync = mgrCls.getDeclaredMethod("createContainer", JSONObject.class);
                       createSync.setAccessible(true);
@@ -615,7 +679,6 @@ jobs:
                       if (created != null) return created;
                   } catch (NoSuchMethodException ignored) {}
 
-                  // Fallback: createContainerAsync(JSONObject, Callback)
                   for (Method m : mgrCls.getMethods()) {
                       if (m.getName().equals("createContainerAsync") && m.getParameterTypes().length == 2
                               && m.getParameterTypes()[0].equals(JSONObject.class)) {
@@ -634,28 +697,20 @@ jobs:
                       }
                   }
 
-                  // Re-check containers list
                   Object mgr2 = ctor.newInstance(ctx);
                   List<?> list2 = (List<?>) getContainers.invoke(mgr2);
                   return (list2 != null && !list2.isEmpty()) ? list2.get(0) : null;
               }
 
               private static int extractContainerId(Object container) {
-                  try {
-                      Field f = container.getClass().getField("id");
-                      return f.getInt(container);
-                  } catch (Throwable ignored) {}
-                  try {
-                      Method m = container.getClass().getMethod("getId");
-                      return (Integer) m.invoke(container);
-                  } catch (Throwable ignored) {}
+                  try { return container.getClass().getField("id").getInt(container); } catch (Throwable ignored) {}
+                  try { return (Integer) container.getClass().getMethod("getId").invoke(container); } catch (Throwable ignored) {}
                   return 1;
               }
 
               private static File extractContainerRoot(Context ctx, Object container, int id) {
                   try {
-                      Method m = container.getClass().getMethod("getRootDir");
-                      Object res = m.invoke(container);
+                      Object res = container.getClass().getMethod("getRootDir").invoke(container);
                       if (res instanceof File) return (File) res;
                   } catch (Throwable ignored) {}
                   return new File(ctx.getFilesDir(), "imagefs/home/xuser-" + id);
@@ -674,15 +729,14 @@ jobs:
                   if (!desktopDir.exists()) desktopDir.mkdirs();
 
                   String driveCPath = driveC.getCanonicalPath();
-                  String exePath = exeFile.getCanonicalPath();
-                  String relUnix = exePath.substring(driveCPath.length()); // starts with /NFSHP2/...
+                  String relUnix = exeFile.getCanonicalPath().substring(driveCPath.length());
                   String relDirUnix = exeFile.getParentFile().getCanonicalPath().substring(driveCPath.length());
-                  String winEscapedPath = ("C:" + relUnix.replace('/', '\\')).replace("\\", "\\\\");
+                  String winEscaped = ("C:" + relUnix.replace('/', '\\')).replace("\\", "\\\\");
 
                   String content =
                           "[Desktop Entry]\n" +
                           "Name=NFS Hot Pursuit 2\n" +
-                          "Exec=env WINEPREFIX=\"/home/xuser/.wine\" wine \"" + winEscapedPath + "\"\n" +
+                          "Exec=env WINEPREFIX=\"/home/xuser/.wine\" wine \"" + winEscaped + "\"\n" +
                           "Type=Application\n" +
                           "StartupNotify=true\n" +
                           "Path=/home/xuser/.wine/dosdevices/c:" + relDirUnix + "\n" +
@@ -701,226 +755,169 @@ jobs:
                   return desktopFile;
               }
 
-              private static void showOrUpdateDialog(Handler main, Activity act, AtomicReference<ProgressDialog> ref, String msg) {
+              private static void updateHud(Handler main, Activity act, AtomicReference<HudHolder> ref,
+                                            GpuAutoConfig.DriverConfig cfg, int pct, String msg) {
                   main.post(() -> {
                       if (act.isFinishing()) return;
-                      ProgressDialog d = ref.get();
-                      if (d == null) {
-                          d = new ProgressDialog(act);
-                          d.setTitle("NFS Hot Pursuit 2");
+                      HudHolder h = ref.get();
+                      if (h == null) {
+                          h = new HudHolder();
+                          Dialog d = new Dialog(act, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
                           d.setCancelable(false);
+
+                          LinearLayout root = new LinearLayout(act);
+                          root.setOrientation(LinearLayout.VERTICAL);
+                          root.setGravity(Gravity.CENTER);
+                          root.setPadding(72, 48, 72, 48);
+                          root.setBackground(new GradientDrawable(
+                                  GradientDrawable.Orientation.TL_BR,
+                                  new int[]{Color.parseColor("#090C12"), Color.parseColor("#141B29"), Color.parseColor("#0A0D14")}
+                          ));
+
+                          View barAccent = new View(act);
+                          LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(260, 8);
+                          aLp.bottomMargin = 22;
+                          barAccent.setLayoutParams(aLp);
+                          barAccent.setBackground(new GradientDrawable(
+                                  GradientDrawable.Orientation.LEFT_RIGHT,
+                                  new int[]{Color.parseColor("#FF6D00"), Color.parseColor("#00B0FF")}
+                          ));
+
+                          TextView title = new TextView(act);
+                          title.setText("NEED FOR SPEED: HOT PURSUIT 2");
+                          title.setTextColor(Color.WHITE);
+                          title.setTextSize(24f);
+                          title.setTypeface(Typeface.DEFAULT_BOLD);
+                          title.setGravity(Gravity.CENTER);
+
+                          TextView gpuBadge = new TextView(act);
+                          gpuBadge.setText("GPU: " + cfg.detectedGpu + "  |  " + cfg.graphicsDriver.toUpperCase() + " + " + cfg.dxWrapper.toUpperCase());
+                          gpuBadge.setTextColor(Color.parseColor("#FFB74D"));
+                          gpuBadge.setTextSize(13f);
+                          gpuBadge.setPadding(0, 12, 0, 26);
+                          gpuBadge.setGravity(Gravity.CENTER);
+
+                          TextView status = new TextView(act);
+                          status.setTextColor(Color.parseColor("#CFD8DC"));
+                          status.setTextSize(14f);
+                          status.setPadding(0, 0, 0, 16);
+                          status.setGravity(Gravity.CENTER);
+
+                          ProgressBar pb = new ProgressBar(act, null, android.R.attr.progressBarStyleHorizontal);
+                          pb.setMax(100);
+                          pb.setLayoutParams(new LinearLayout.LayoutParams(
+                                  LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+                          root.addView(barAccent);
+                          root.addView(title);
+                          root.addView(gpuBadge);
+                          root.addView(status);
+                          root.addView(pb);
+                          d.setContentView(root);
                           d.show();
-                          ref.set(d);
+
+                          h.dialog = d;
+                          h.statusView = status;
+                          h.progressBar = pb;
+                          ref.set(h);
                       }
-                      d.setMessage(msg);
+                      h.statusView.setText(msg);
+                      h.progressBar.setProgress(pct);
                   });
               }
 
-              private static void dismissDialog(Handler main, AtomicReference<ProgressDialog> ref) {
+              private static void dismissHud(Handler main, AtomicReference<HudHolder> ref) {
                   main.post(() -> {
-                      ProgressDialog d = ref.getAndSet(null);
-                      if (d != null && d.isShowing()) {
-                          try { d.dismiss(); } catch (Throwable ignored) {}
+                      HudHolder h = ref.getAndSet(null);
+                      if (h != null && h.dialog != null && h.dialog.isShowing()) {
+                          try { h.dialog.dismiss(); } catch (Throwable ignored) {}
                       }
                   });
               }
           }
           '''.replace("__IMGFS_CLS__", imgfs_fqcn).replace("__CMGR_CLS__", cmgr_fqcn).replace("__XSERVER_CLS__", xserver_fqcn)
 
-          with open(os.path.join(custom_java_dir, "NFSHP2AutoBoot.java"), "w", encoding="utf-8") as f:
+          with open(os.path.join(java_out_dir, "NFSHP2AutoBoot.java"), "w", encoding="utf-8") as f:
               f.write(autoboot_java)
 
-          # 5. Write NFSHP2BootActivity.java (NFS-Themed Racing HUD Splash + Pre-Flight Check)
-          boot_java = r'''package com.winlator.nfshp2;
-
-          import android.app.Activity;
-          import android.content.Intent;
-          import android.graphics.Color;
-          import android.graphics.Typeface;
-          import android.graphics.drawable.GradientDrawable;
-          import android.os.Bundle;
-          import android.os.Handler;
-          import android.os.Looper;
-          import android.view.Gravity;
-          import android.view.View;
-          import android.widget.LinearLayout;
-          import android.widget.TextView;
-
-          public class NFSHP2BootActivity extends Activity {
-              private static final String MAIN_ACTIVITY_CLS = "__MAIN_ACTIVITY__";
-
-              @Override
-              protected void onCreate(Bundle savedInstanceState) {
-                  super.onCreate(savedInstanceState);
-
-                  GpuAutoConfig.DriverConfig cfg = GpuAutoConfig.resolveConfig(this);
-                  GameSourceExtractor.installNfsControls(this);
-                  String gameZip = GameSourceExtractor.findGameZipAsset(this);
-
-                  LinearLayout root = new LinearLayout(this);
-                  root.setOrientation(LinearLayout.VERTICAL);
-                  root.setGravity(Gravity.CENTER);
-                  root.setPadding(72, 48, 72, 48);
-                  GradientDrawable bg = new GradientDrawable(
-                          GradientDrawable.Orientation.TL_BR,
-                          new int[]{Color.parseColor("#090C12"), Color.parseColor("#141B29"), Color.parseColor("#0A0D14")}
-                  );
-                  root.setBackground(bg);
-
-                  View accent = new View(this);
-                  LinearLayout.LayoutParams accentLp = new LinearLayout.LayoutParams(260, 8);
-                  accentLp.bottomMargin = 24;
-                  accent.setLayoutParams(accentLp);
-                  accent.setBackground(new GradientDrawable(
-                          GradientDrawable.Orientation.LEFT_RIGHT,
-                          new int[]{Color.parseColor("#FF6D00"), Color.parseColor("#00B0FF")}
-                  ));
-
-                  TextView title = new TextView(this);
-                  title.setText("NEED FOR SPEED: HOT PURSUIT 2");
-                  title.setTextColor(Color.WHITE);
-                  title.setTextSize(26f);
-                  title.setTypeface(Typeface.DEFAULT_BOLD);
-                  title.setGravity(Gravity.CENTER);
-
-                  TextView gpuBadge = new TextView(this);
-                  gpuBadge.setText("GPU: " + cfg.detectedGpu + "  |  ENGINE: " + cfg.graphicsDriver.toUpperCase() + " + " + cfg.dxWrapper.toUpperCase());
-                  gpuBadge.setTextColor(Color.parseColor("#FFB74D"));
-                  gpuBadge.setTextSize(13f);
-                  gpuBadge.setPadding(0, 14, 0, 28);
-                  gpuBadge.setGravity(Gravity.CENTER);
-
-                  TextView status = new TextView(this);
-                  status.setTextColor(Color.parseColor("#CFD8DC"));
-                  status.setTextSize(15f);
-                  status.setGravity(Gravity.CENTER);
-
-                  root.addView(accent);
-                  root.addView(title);
-                  root.addView(gpuBadge);
-                  root.addView(status);
-                  setContentView(root);
-
-                  if (gameZip == null) {
-                      status.setText("Base APK Ready!\n\nMT Manager mein yeh APK kholein -> assets/game/ folder mein apni NFS .zip file (Store mode) ADD karein aur Auto-Sign karke install karein.");
-                      return;
-                  }
-
-                  status.setText("Initializing Racing Engine & Advance Controls...");
-                  new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                      try {
-                          Intent i = new Intent(this, Class.forName(MAIN_ACTIVITY_CLS));
-                          i.putExtra("nfshp2_autoboot", true);
-                          startActivity(i);
-                          finish();
-                      } catch (Throwable t) {
-                          status.setText("Launch Error: " + t.getMessage());
-                      }
-                  }, 700);
-              }
-          }
-          '''.replace("__MAIN_ACTIVITY__", main_fqcn)
-
-          with open(os.path.join(custom_java_dir, "NFSHP2BootActivity.java"), "w", encoding="utf-8") as f:
-              f.write(boot_java)
-
-          # 6. Safely hook MainActivity.java right after super.onCreate(...)
-          if main_path and "NFSHP2AutoBoot.attach" not in main_code:
-              patched_main, count = re.subn(
-                  r'(super\.onCreate\s*\([^;]*\)\s*;)',
-                  r'\1\n        com.winlator.nfshp2.NFSHP2AutoBoot.attach(this);',
-                  main_code,
-                  count=1
+          # 6. Inject 1-line safe smali hook into MainActivity.onCreate()
+          if "Lcom/winlator/nfshp2/NFSHP2AutoBoot;->attach" not in main_smali:
+              m_method = re.search(
+                  r'(\.method[^\n]*\bonCreate\(Landroid/os/Bundle;\)V\b.*?\.end method)',
+                  main_smali,
+                  re.DOTALL
               )
-              if count == 0:
-                  raise RuntimeError("MainActivity.java mein super.onCreate nahi mila!")
+              if not m_method:
+                  raise RuntimeError("MainActivity.smali mein onCreate(Bundle) method nahi mila!")
+
+              method_body = m_method.group(1)
+              m_super = re.search(
+                  r'([ \t]*invoke-super(?:/range)?\s+\{([^}]+)\},\s*L[^;]+;->onCreate\(Landroid/os/Bundle;\)V[^\n]*)',
+                  method_body
+              )
+              if not m_super:
+                  raise RuntimeError("MainActivity.onCreate mein invoke-super nahi mila!")
+
+              reg_token = re.split(r'[\s,\.]+', m_super.group(2).strip())[0]
+              hook_line = f"\n    invoke-static/range {{{reg_token} .. {reg_token}}}, Lcom/winlator/nfshp2/NFSHP2AutoBoot;->attach(Landroid/app/Activity;)V"
+              new_body = method_body[:m_super.end(1)] + hook_line + method_body[m_super.end(1):]
+              patched_smali = main_smali[:m_method.start(1)] + new_body + main_smali[m_method.end(1):]
+
               with open(main_path, "w", encoding="utf-8") as f:
-                  f.write(patched_main)
-              print("Hooked MainActivity.java successfully.")
-
-          # 7. Patch AndroidManifest.xml cleanly using XML ElementTree
-          ANDROID_NS = "http://schemas.android.com/apk/res/android"
-          TOOLS_NS = "http://schemas.android.com/tools"
-          ET.register_namespace("android", ANDROID_NS)
-          ET.register_namespace("tools", TOOLS_NS)
-
-          tree = ET.parse(manifest_path)
-          root_el = tree.getroot()
-          app_el = root_el.find("application")
-          if app_el is None:
-              raise RuntimeError("AndroidManifest.xml mein <application> nahi mila!")
-
-          app_el.set(f"{{{ANDROID_NS}}}label", "NFS Hot Pursuit 2")
-
-          # Remove MAIN/LAUNCHER intent-filter from original launcher activity
-          for act in app_el.findall("activity"):
-              for flt in list(act.findall("intent-filter")):
-                  actions = [a.get(f"{{{ANDROID_NS}}}name") for a in flt.findall("action")]
-                  cats = [c.get(f"{{{ANDROID_NS}}}name") for c in flt.findall("category")]
-                  if "android.intent.action.MAIN" in actions and "android.intent.category.LAUNCHER" in cats:
-                      act.remove(flt)
-
-          # Add NFSHP2BootActivity as sole LAUNCHER
-          boot_act = ET.SubElement(app_el, "activity", {
-              f"{{{ANDROID_NS}}}name": "com.winlator.nfshp2.NFSHP2BootActivity",
-              f"{{{ANDROID_NS}}}exported": "true",
-              f"{{{ANDROID_NS}}}screenOrientation": "sensorLandscape",
-              f"{{{ANDROID_NS}}}theme": "@android:style/Theme.Black.NoTitleBar.Fullscreen"
-          })
-          flt = ET.SubElement(boot_act, "intent-filter")
-          ET.SubElement(flt, "action", {f"{{{ANDROID_NS}}}name": "android.intent.action.MAIN"})
-          ET.SubElement(flt, "category", {f"{{{ANDROID_NS}}}name": "android.intent.category.LAUNCHER"})
-
-          tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
-          print("Patched AndroidManifest.xml cleanly.")
-
-          # 8. Patch app/build.gradle so assets/game/*.zip is stored uncompressed (noCompress)
-          with open(gradle_path, "r", encoding="utf-8") as f:
-              gradle = f.read()
-          if "noCompress" not in gradle:
-              gradle = gradle.replace(
-                  "android {",
-                  'android {\n    aaptOptions {\n        noCompress "zip", "txz", "tzst", "dll", "icp"\n    }\n',
-                  1
-              )
-              with open(gradle_path, "w", encoding="utf-8") as f:
-                  f.write(gradle)
-              print("Patched app/build.gradle with noCompress.")
+                  f.write(patched_smali)
+              print(f"Injected safe smali hook into {main_path} using register {reg_token}")
           PYEOF
 
-      - name: 9. Compile, Align & Sign Base APK
+      - name: 8. Compile Custom Engine to DEX & Rebuild Signed Base APK
         run: |
-          cd winlator-src
-          if [ -f ./gradlew ]; then
-            chmod +x ./gradlew
-            ./gradlew assembleRelease --no-daemon || ./gradlew assembleDebug --no-daemon
-          else
-            gradle assembleRelease --no-daemon || gradle assembleDebug --no-daemon
-          fi
+          ANDROID_JAR=$(ls -d "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -n 1)
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          echo "Using android.jar: $ANDROID_JAR"
+          echo "Using build-tools: $BUILD_TOOLS"
 
-          RAW_APK=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
-          if [ -z "$RAW_APK" ]; then
-            echo "ERROR: APK compile nahi hui!"
+          mkdir -p custom_classes custom_dex
+          javac -source 8 -target 8 -cp "$ANDROID_JAR" -d custom_classes \
+            $(find custom_java -name "*.java")
+
+          "$BUILD_TOOLS/d8" --min-api 26 --lib "$ANDROID_JAR" --output custom_dex \
+            $(find custom_classes -name "*.class")
+
+          if [ ! -f custom_dex/classes.dex ]; then
+            echo "ERROR: d8 ne custom classes.dex nahi banayi!"
             exit 1
           fi
 
-          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          # Rebuild patched APK with apktool (untouched binary resources = zero aapt2 errors)
+          java -Xmx3g -jar tmp_dl/apktool.jar b -o unsigned_raw.apk apk_work
+
+          # Append our compiled DEX as the next sequential classesN.dex
+          MAX_DEX=$(unzip -Z1 unsigned_raw.apk | grep -E '^classes[0-9]*\.dex$' \
+            | sed -E 's/^classes([0-9]*)\.dex$/\1/' \
+            | awk '{if($0=="") print 1; else print $0}' | sort -n | tail -n 1)
+          NEXT_DEX=$((MAX_DEX + 1))
+          echo "Adding custom DEX as classes${NEXT_DEX}.dex"
+          cp custom_dex/classes.dex "custom_dex/classes${NEXT_DEX}.dex"
+          zip -0 -j unsigned_raw.apk "custom_dex/classes${NEXT_DEX}.dex"
+
+          # Generate keystore, zipalign & sign (V1 + V2 + V3)
           keytool -genkeypair -v -keystore release.keystore -alias nfshp2 \
             -keyalg RSA -keysize 2048 -validity 10000 \
             -storepass nfshp2pass -keypass nfshp2pass \
             -dname "CN=NFSHP2, OU=Port, O=Custom, L=PK, S=PB, C=PK"
 
-          "$BUILD_TOOLS/zipalign" -p -f 4 "$RAW_APK" "$GITHUB_WORKSPACE/aligned.apk"
+          "$BUILD_TOOLS/zipalign" -p -f 4 unsigned_raw.apk aligned.apk
           "$BUILD_TOOLS/apksigner" sign \
             --ks release.keystore --ks-pass pass:nfshp2pass --key-pass pass:nfshp2pass \
-            --out "$GITHUB_WORKSPACE/NFSHP2_Base_MTManager.apk" "$GITHUB_WORKSPACE/aligned.apk"
+            --out "$GITHUB_WORKSPACE/NFSHP2_Base_MTManager.apk" aligned.apk
 
-          "$BUILD_TOOLS/apksigner" verify "$GITHUB_WORKSPACE/NFSHP2_Base_MTManager.apk"
+          # Strict Final Verification before publishing
+          "$BUILD_TOOLS/apksigner" verify --verbose "$GITHUB_WORKSPACE/NFSHP2_Base_MTManager.apk"
+          unzip -l "$GITHUB_WORKSPACE/NFSHP2_Base_MTManager.apk" | grep -E "assets/(game|patches|controls)/|classes${NEXT_DEX}\.dex"
           ls -lh "$GITHUB_WORKSPACE/NFSHP2_Base_MTManager.apk"
 
-      - name: 10. Publish Base APK to GitHub Releases
+      - name: 9. Publish Verified Base APK to Releases
         run: |
           gh release delete nfs-base-apk --yes || true
           gh release create nfs-base-apk "$GITHUB_WORKSPACE/NFSHP2_Base_MTManager.apk" \
             --title "NFS Hot Pursuit 2 - Base APK (MT Manager Ready)" \
-            --notes "Open in MT Manager -> assets/game/ -> Add your NFS .zip (Store / Level 0) -> Auto-Sign -> Install."
+            --notes "Verified Base APK. Open in MT Manager -> assets/game/ -> Add your NFS .zip (Store / Level 0) -> Auto-Sign -> Install."
