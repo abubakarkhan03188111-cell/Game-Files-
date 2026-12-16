@@ -46,7 +46,6 @@ jobs:
             yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
           fi
 
-          # Detect Gradle version from wrapper to pick compatible Java (11 vs 17)
           WRAPPER="NFSIISE/src/Android/gradle/wrapper/gradle-wrapper.properties"
           CHOSEN_JAVA="$JAVA_HOME_17_X64"
           if [ -f "$WRAPPER" ]; then
@@ -59,7 +58,6 @@ jobs:
           echo "JAVA_HOME=$CHOSEN_JAVA" >> "$GITHUB_ENV"
           echo "$CHOSEN_JAVA/bin" >> "$GITHUB_PATH"
 
-          # Match ndkVersion if hardcoded in build.gradle, else use latest installed NDK
           GRADLE_FILE="NFSIISE/src/Android/app/build.gradle"
           REQ_NDK=$(grep -oP 'ndkVersion\s+["'\'']\K[0-9.]+' "$GRADLE_FILE" 2>/dev/null | head -n 1 || true)
           if [ -n "$REQ_NDK" ]; then
@@ -88,13 +86,60 @@ jobs:
 
           repo_root = "NFSIISE"
           android_dir = os.path.join(repo_root, "src/Android")
-          app_dir = os.path.join(android_dir, "app")
-          main_dir = os.path.join(app_dir, "src/main")
-          manifest_path = os.path.join(main_dir, "AndroidManifest.xml")
-          gradle_path = os.path.join(app_dir, "build.gradle")
+          sdl_android_dir = os.path.join(
+              os.environ.get("GITHUB_WORKSPACE", "."),
+              f"SDL2-{os.environ.get('SDL2_VER', '2.30.9')}",
+              "android-project"
+          )
+
+          def find_first(base, filename, must_contain=None):
+              if not os.path.isdir(base):
+                  return None
+              for r, _, fs in os.walk(base):
+                  if "jni/SDL" in r.replace("\\", "/"):
+                      continue
+                  if filename in fs:
+                      p = os.path.join(r, filename)
+                      if must_contain:
+                          with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                              if must_contain not in f.read():
+                                  continue
+                      return p
+              return None
+
+          manifest_path = find_first(android_dir, "AndroidManifest.xml")
+          gradle_path = find_first(android_dir, "build.gradle", "android {") or find_first(android_dir, "build.gradle")
+
+          if not manifest_path:
+              sdl_manifest = find_first(sdl_android_dir, "AndroidManifest.xml")
+              if not sdl_manifest:
+                  raise RuntimeError("AndroidManifest.xml na NFSIISE mein mili na SDL2 template mein!")
+              target_main = os.path.join(android_dir, "app/src/main")
+              os.makedirs(target_main, exist_ok=True)
+              shutil.copy2(sdl_manifest, os.path.join(target_main, "AndroidManifest.xml"))
+              sdl_java = os.path.join(os.path.dirname(sdl_manifest), "java")
+              if os.path.isdir(sdl_java):
+                  shutil.copytree(sdl_java, os.path.join(target_main, "java"), dirs_exist_ok=True)
+              manifest_path = os.path.join(target_main, "AndroidManifest.xml")
+              print("Copied AndroidManifest.xml & SDL Java from SDL2 template.")
+
+          if not gradle_path:
+              sdl_gradle = find_first(sdl_android_dir, "build.gradle", "android {")
+              if sdl_gradle:
+                  target_app = os.path.join(android_dir, "app")
+                  os.makedirs(target_app, exist_ok=True)
+                  shutil.copy2(sdl_gradle, os.path.join(target_app, "build.gradle"))
+                  gradle_path = os.path.join(target_app, "build.gradle")
+                  print("Copied app/build.gradle from SDL2 template.")
+
+          main_dir = os.path.dirname(manifest_path)
+          app_dir = os.path.dirname(gradle_path) if gradle_path else os.path.join(android_dir, "app")
           assets_game = os.path.join(main_dir, "assets/game")
           assets_defaults = os.path.join(main_dir, "assets/defaults")
           custom_java_dir = os.path.join(main_dir, "java/com/nfspack")
+
+          print("Using Manifest:", manifest_path)
+          print("Using Gradle:", gradle_path)
 
           os.makedirs(assets_game, exist_ok=True)
           os.makedirs(assets_defaults, exist_ok=True)
@@ -154,7 +199,6 @@ jobs:
                       )
                       needs_stdlib = True
 
-                  # Ensure chdir(getenv("NFSIISE_DATA_DIR")) inside main/SDL_main on Android
                   m_main = re.search(r'(\bint\s+(?:SDL_)?main\s*\([^)]*\)\s*\{)', code)
                   if m_main and "NFSIISE_DATA_DIR" not in code[m_main.end(1):m_main.end(1)+220]:
                       inject = (
@@ -185,8 +229,10 @@ jobs:
           root_el = tree.getroot()
           app_el = root_el.find("application")
 
-          with open(gradle_path, "r", encoding="utf-8") as f:
-              gradle_txt = f.read()
+          gradle_txt = ""
+          if gradle_path and os.path.isfile(gradle_path):
+              with open(gradle_path, "r", encoding="utf-8") as f:
+                  gradle_txt = f.read()
 
           pkg = root_el.get("package")
           if not pkg:
@@ -196,17 +242,18 @@ jobs:
 
           orig_act_el = None
           orig_act_name = None
-          for act in app_el.findall("activity"):
-              for flt in list(act.findall("intent-filter")):
-                  acts = [a.get(f"{{{ANDROID_NS}}}name") for a in flt.findall("action")]
-                  cats = [c.get(f"{{{ANDROID_NS}}}name") for c in flt.findall("category")]
-                  if "android.intent.action.MAIN" in acts and "android.intent.category.LAUNCHER" in cats:
-                      orig_act_el = act
-                      orig_act_name = act.get(f"{{{ANDROID_NS}}}name")
-                      act.remove(flt)
+          if app_el is not None:
+              for act in app_el.findall("activity"):
+                  for flt in list(act.findall("intent-filter")):
+                      acts = [a.get(f"{{{ANDROID_NS}}}name") for a in flt.findall("action")]
+                      cats = [c.get(f"{{{ANDROID_NS}}}name") for c in flt.findall("category")]
+                      if "android.intent.action.MAIN" in acts and "android.intent.category.LAUNCHER" in cats:
+                          orig_act_el = act
+                          orig_act_name = act.get(f"{{{ANDROID_NS}}}name")
+                          act.remove(flt)
+                          break
+                  if orig_act_el is not None:
                       break
-              if orig_act_el is not None:
-                  break
 
           if not orig_act_name:
               orig_act_fqcn = "org.libsdl.app.SDLActivity"
@@ -219,20 +266,22 @@ jobs:
 
           print("Detected original SDL launcher activity:", orig_act_fqcn)
 
-          # Ensure original activity class is non-final if local
           orig_simple = orig_act_fqcn.split(".")[-1]
           for r, _, fs in os.walk(os.path.join(main_dir, "java")):
               if orig_simple + ".java" in fs:
                   p = os.path.join(r, orig_simple + ".java")
                   with open(p, "r", encoding="utf-8") as f:
                       txt = f.read()
-                  new_txt = re.sub(r'\bpublic\s+final\s+class\s+' + re.escape(orig_simple) + r'\b',
-                                   f'public class {orig_simple}', txt)
+                  new_txt = re.sub(
+                      r'\bpublic\s+final\s+class\s+' + re.escape(orig_simple) + r'\b',
+                      f'public class {orig_simple}',
+                      txt
+                  )
                   if new_txt != txt:
                       with open(p, "w", encoding="utf-8") as f:
                           f.write(new_txt)
 
-          # 4. Write NFSDataManager.java (Auto-extracts assets/game/*.zip with lowercase normalization + default nfs2se.conf)
+          # 4. Write NFSDataManager.java
           data_mgr_java = r'''package com.nfspack;
 
           import android.content.Context;
@@ -324,7 +373,6 @@ jobs:
                   try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(ctx.getAssets().open(zipAsset), 65536))) {
                       ZipEntry e;
                       while ((e = zis.getNextEntry()) != null) {
-                          // Normalize Windows slashes & force lowercase for Unix/Android compatibility
                           String normName = e.getName().replace('\\', '/').toLowerCase(Locale.US);
                           while (normName.startsWith("/")) normName = normName.substring(1);
                           if (normName.isEmpty()) { zis.closeEntry(); continue; }
@@ -445,7 +493,7 @@ jobs:
           with open(os.path.join(custom_java_dir, "NFSDataManager.java"), "w", encoding="utf-8") as f:
               f.write(data_mgr_java)
 
-          # 5. Write NfsTouchOverlayView.java (Advance NFS-Theme Multi-Touch Racing Controls)
+          # 5. Write NfsTouchOverlayView.java
           overlay_java = r'''package com.nfspack;
 
           import android.app.Activity;
@@ -523,14 +571,12 @@ jobs:
                   int amber  = Color.parseColor("#FFC400");
                   int slate  = Color.parseColor("#90A4AE");
 
-                  // Left steering + camera/horn/HUD
                   buttons.add(new HudBtn("<",     KeyEvent.KEYCODE_DPAD_LEFT,  false, cyan));
                   buttons.add(new HudBtn(">",     KeyEvent.KEYCODE_DPAD_RIGHT, false, cyan));
                   buttons.add(new HudBtn("CAM",   KeyEvent.KEYCODE_C,          true,  amber));
                   buttons.add(new HudBtn("HORN",  KeyEvent.KEYCODE_H,          true,  slate));
                   buttons.add(new HudBtn("HUD",   KeyEvent.KEYCODE_F5,         true,  slate));
 
-                  // Right pedals + handbrake + manual shift + reset + menu OK
                   buttons.add(new HudBtn("GAS",   KeyEvent.KEYCODE_DPAD_UP,    false, orange));
                   buttons.add(new HudBtn("BRK",   KeyEvent.KEYCODE_DPAD_DOWN,  false, red));
                   buttons.add(new HudBtn("DRIFT", KeyEvent.KEYCODE_SPACE,      true,  amber));
@@ -539,7 +585,6 @@ jobs:
                   buttons.add(new HudBtn("SHFT-", KeyEvent.KEYCODE_Z,          true,  cyan));
                   buttons.add(new HudBtn("OK",    KeyEvent.KEYCODE_ENTER,      true,  orange));
 
-                  // Top center pause & hide/show controls toggle
                   buttons.add(new HudBtn("PAUSE", KeyEvent.KEYCODE_ESCAPE,     false, slate));
                   buttons.add(new HudBtn("CTRL",  TOGGLE_KEY,                  false, cyan));
               }
@@ -557,25 +602,22 @@ jobs:
                   super.onSizeChanged(w, h, oldw, oldh);
                   if (w <= 0 || h <= 0) return;
 
-                  // Left cluster
-                  setRect(0,   w * 0.02f, h * 0.66f, w * 0.15f, h * 0.94f);  // <
-                  setRect(1,   w * 0.17f, h * 0.66f, w * 0.30f, h * 0.94f);  // >
-                  setCircle(2, w * 0.07f, h * 0.27f, h * 0.072f);            // CAM
-                  setCircle(3, w * 0.07f, h * 0.47f, h * 0.072f);            // HORN
-                  setCircle(4, w * 0.17f, h * 0.27f, h * 0.062f);            // HUD
+                  setRect(0,   w * 0.02f, h * 0.66f, w * 0.15f, h * 0.94f);
+                  setRect(1,   w * 0.17f, h * 0.66f, w * 0.30f, h * 0.94f);
+                  setCircle(2, w * 0.07f, h * 0.27f, h * 0.072f);
+                  setCircle(3, w * 0.07f, h * 0.47f, h * 0.072f);
+                  setCircle(4, w * 0.17f, h * 0.27f, h * 0.062f);
 
-                  // Right cluster
-                  setRect(5,   w * 0.85f, h * 0.58f, w * 0.98f, h * 0.94f);  // GAS
-                  setRect(6,   w * 0.71f, h * 0.68f, w * 0.83f, h * 0.94f);  // BRK
-                  setCircle(7, w * 0.915f, h * 0.41f, h * 0.088f);           // DRIFT
-                  setCircle(8, w * 0.915f, h * 0.19f, h * 0.070f);           // RST
-                  setCircle(9, w * 0.77f,  h * 0.51f, h * 0.068f);           // SHFT+
-                  setCircle(10,w * 0.77f,  h * 0.32f, h * 0.068f);           // SHFT-
-                  setCircle(11,w * 0.62f,  h * 0.82f, h * 0.075f);           // OK
+                  setRect(5,   w * 0.85f, h * 0.58f, w * 0.98f, h * 0.94f);
+                  setRect(6,   w * 0.71f, h * 0.68f, w * 0.83f, h * 0.94f);
+                  setCircle(7, w * 0.915f, h * 0.41f, h * 0.088f);
+                  setCircle(8, w * 0.915f, h * 0.19f, h * 0.070f);
+                  setCircle(9, w * 0.77f,  h * 0.51f, h * 0.068f);
+                  setCircle(10,w * 0.77f,  h * 0.32f, h * 0.068f);
+                  setCircle(11,w * 0.62f,  h * 0.82f, h * 0.075f);
 
-                  // Top center
-                  setRect(12,  w * 0.41f, h * 0.03f, w * 0.495f, h * 0.12f); // PAUSE
-                  setRect(13,  w * 0.515f,h * 0.03f, w * 0.595f, h * 0.12f); // CTRL
+                  setRect(12,  w * 0.41f, h * 0.03f, w * 0.495f, h * 0.12f);
+                  setRect(13,  w * 0.515f,h * 0.03f, w * 0.595f, h * 0.12f);
               }
 
               @Override
@@ -617,7 +659,6 @@ jobs:
                   int action = event.getActionMasked();
                   int actionIdx = event.getActionIndex();
 
-                  // Check CTRL toggle on new finger press
                   if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
                       float x = event.getX(actionIdx);
                       float y = event.getY(actionIdx);
@@ -630,7 +671,7 @@ jobs:
                       }
                       if (controlsHidden) return false;
                       if (action == MotionEvent.ACTION_DOWN && !hitsAnyGameButton(x, y)) {
-                          return false; // Let screen taps reach SDL menus
+                          return false;
                       }
                   }
 
@@ -713,7 +754,7 @@ jobs:
           with open(os.path.join(custom_java_dir, "NfsTouchOverlayView.java"), "w", encoding="utf-8") as f:
               f.write(overlay_java)
 
-          # 6. Write NFSGameActivity.java (Extends original SDLActivity -> sets env before SDL init + attaches Touch HUD)
+          # 6. Write NFSGameActivity.java
           game_act_java = f'''package com.nfspack;
 
           import android.os.Bundle;
@@ -739,7 +780,7 @@ jobs:
           with open(os.path.join(custom_java_dir, "NFSGameActivity.java"), "w", encoding="utf-8") as f:
               f.write(game_act_java)
 
-          # 7. Write NFSLauncherActivity.java (Sleek NFS Splash + Auto-Extractor + Direct Native Boot)
+          # 7. Write NFSLauncherActivity.java
           launcher_java = r'''package com.nfspack;
 
           import android.app.Activity;
@@ -856,37 +897,38 @@ jobs:
               f.write(launcher_java)
 
           # 8. Register NFSLauncherActivity & NFSGameActivity in AndroidManifest.xml
-          app_el.set(f"{{{ANDROID_NS}}}label", "NFS II SE")
+          if app_el is not None:
+              app_el.set(f"{{{ANDROID_NS}}}label", "NFS II SE")
 
-          launch_act = ET.SubElement(app_el, "activity", {
-              f"{{{ANDROID_NS}}}name": "com.nfspack.NFSLauncherActivity",
-              f"{{{ANDROID_NS}}}exported": "true",
-              f"{{{ANDROID_NS}}}screenOrientation": "sensorLandscape",
-              f"{{{ANDROID_NS}}}theme": "@android:style/Theme.Black.NoTitleBar.Fullscreen"
-          })
-          flt = ET.SubElement(launch_act, "intent-filter")
-          ET.SubElement(flt, "action", {f"{{{ANDROID_NS}}}name": "android.intent.action.MAIN"})
-          ET.SubElement(flt, "category", {f"{{{ANDROID_NS}}}name": "android.intent.category.LAUNCHER"})
+              launch_act = ET.SubElement(app_el, "activity", {
+                  f"{{{ANDROID_NS}}}name": "com.nfspack.NFSLauncherActivity",
+                  f"{{{ANDROID_NS}}}exported": "true",
+                  f"{{{ANDROID_NS}}}screenOrientation": "sensorLandscape",
+                  f"{{{ANDROID_NS}}}theme": "@android:style/Theme.Black.NoTitleBar.Fullscreen"
+              })
+              flt = ET.SubElement(launch_act, "intent-filter")
+              ET.SubElement(flt, "action", {f"{{{ANDROID_NS}}}name": "android.intent.action.MAIN"})
+              ET.SubElement(flt, "category", {f"{{{ANDROID_NS}}}name": "android.intent.category.LAUNCHER"})
 
-          game_attrs = {
-              f"{{{ANDROID_NS}}}name": "com.nfspack.NFSGameActivity",
-              f"{{{ANDROID_NS}}}exported": "false",
-              f"{{{ANDROID_NS}}}screenOrientation": "sensorLandscape",
-              f"{{{ANDROID_NS}}}theme": "@android:style/Theme.Black.NoTitleBar.Fullscreen",
-              f"{{{ANDROID_NS}}}configChanges": "layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
-          }
-          if orig_act_el is not None:
-              for k in ("configChanges", "launchMode", "hardwareAccelerated"):
-                  val = orig_act_el.get(f"{{{ANDROID_NS}}}{k}")
-                  if val:
-                      game_attrs[f"{{{ANDROID_NS}}}{k}"] = val
-          ET.SubElement(app_el, "activity", game_attrs)
+              game_attrs = {
+                  f"{{{ANDROID_NS}}}name": "com.nfspack.NFSGameActivity",
+                  f"{{{ANDROID_NS}}}exported": "false",
+                  f"{{{ANDROID_NS}}}screenOrientation": "sensorLandscape",
+                  f"{{{ANDROID_NS}}}theme": "@android:style/Theme.Black.NoTitleBar.Fullscreen",
+                  f"{{{ANDROID_NS}}}configChanges": "layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+              }
+              if orig_act_el is not None:
+                  for k in ("configChanges", "launchMode", "hardwareAccelerated"):
+                      val = orig_act_el.get(f"{{{ANDROID_NS}}}{k}")
+                      if val:
+                          game_attrs[f"{{{ANDROID_NS}}}{k}"] = val
+              ET.SubElement(app_el, "activity", game_attrs)
 
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
           print("Patched AndroidManifest.xml cleanly.")
 
-          # 9. Ensure noCompress "zip" in app/build.gradle so assets/game/*.zip loads smoothly
-          if "noCompress" not in gradle_txt:
+          # 9. Ensure noCompress "zip" in app/build.gradle
+          if gradle_path and os.path.isfile(gradle_path) and "noCompress" not in gradle_txt:
               gradle_txt = gradle_txt.replace(
                   "android {",
                   'android {\n    aaptOptions {\n        noCompress "zip"\n    }\n',
