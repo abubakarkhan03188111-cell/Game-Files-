@@ -144,7 +144,6 @@ jobs:
                   print("Copied app/build.gradle from SDL2 template.")
 
           main_dir = os.path.dirname(manifest_path)
-          app_dir = os.path.dirname(gradle_path) if gradle_path else os.path.join(android_dir, "app")
           assets_game = os.path.join(main_dir, "assets/game")
           assets_defaults = os.path.join(main_dir, "assets/defaults")
           custom_java_dir = os.path.join(main_dir, "java/com/nfspack")
@@ -174,9 +173,7 @@ jobs:
                   "Compression Level: Store (Level 0) + Auto-Sign ON -> OK.\n"
               )
 
-          # 2. Patch NFSIISE C/C++ source:
-          #    a) Fix cpu_set_t / CPU_ZERO / CPU_SET / sched_setaffinity on Android NDK
-          #    b) Read NFSIISE_DATA_DIR env var first (fallback to /sdcard/NFSIISE)
+          # 2. Patch NFSIISE C/C++ source safely WITHOUT ever putting #include above #define _GNU_SOURCE
           src_dir = os.path.join(repo_root, "src")
           sdl_skip = os.path.abspath(os.path.join(repo_root, "src/Android/app/jni/SDL"))
           patched_c = 0
@@ -193,18 +190,8 @@ jobs:
 
                   orig_code = code
                   needs_stdlib = False
-
-                  if any(tok in code for tok in ("cpu_set_t", "CPU_ZERO", "CPU_SET", "sched_setaffinity")):
-                      sched_hdr = (
-                          "#ifndef _GNU_SOURCE\n"
-                          "#define _GNU_SOURCE\n"
-                          "#endif\n"
-                          "#include <sched.h>\n"
-                      )
-                      if "#include <sched.h>" not in code:
-                          code = sched_hdr + code
-                      elif "_GNU_SOURCE" not in code:
-                          code = "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n" + code
+                  needs_unistd = False
+                  needs_sched = any(tok in code for tok in ("cpu_set_t", "CPU_ZERO", "CPU_SET", "sched_setaffinity"))
 
                   if '"/sdcard/NFSIISE"' in code or '"/storage/emulated/0/NFSIISE"' in code:
                       code = code.replace(
@@ -233,11 +220,28 @@ jobs:
                       )
                       code = code[:m_main.end(1)] + inject + code[m_main.end(1):]
                       needs_stdlib = True
-                      if "<unistd.h>" not in code:
-                          code = "#include <unistd.h>\n" + code
+                      needs_unistd = True
 
+                  extra_hdrs = []
                   if needs_stdlib and "<stdlib.h>" not in code and "<cstdlib>" not in code:
-                      code = "#include <stdlib.h>\n" + code
+                      extra_hdrs.append("#include <stdlib.h>")
+                  if needs_unistd and "<unistd.h>" not in code:
+                      extra_hdrs.append("#include <unistd.h>")
+                  if needs_sched and "<sched.h>" not in code:
+                      extra_hdrs.append("#include <sched.h>")
+
+                  if extra_hdrs:
+                      hdr_block = "\n".join(extra_hdrs) + "\n"
+                      m_inc = re.search(r'^[ \t]*#\s*include\b[^\n]*\n', code, re.MULTILINE)
+                      if m_inc:
+                          code = code[:m_inc.end()] + hdr_block + code[m_inc.end():]
+                      else:
+                          code = hdr_block + code
+
+                  # Guarantee _GNU_SOURCE is at LINE 1 BEFORE every #include if sched/cpu_set is used
+                  if needs_sched:
+                      gnu_val = " 1" if re.search(r'^\s*#\s*define\s+_GNU_SOURCE\s+1\b', code, re.MULTILINE) else ""
+                      code = f"#ifndef _GNU_SOURCE\n#define _GNU_SOURCE{gnu_val}\n#endif\n" + code
 
                   if code != orig_code:
                       with open(fpath, "w", encoding="utf-8") as f:
@@ -247,7 +251,26 @@ jobs:
 
           print("Total C/C++ files patched:", patched_c)
 
-          # 3. Parse AndroidManifest.xml & build.gradle to find original launcher SDLActivity class
+          # 3. Discover real Java classes & verify SDLActivity subclass
+          java_root = os.path.join(main_dir, "java")
+          existing_classes = {}
+          sdl_subclasses = []
+          for r, _, fs in os.walk(java_root, followlinks=True):
+              for fn in fs:
+                  if not fn.endswith(".java"):
+                      continue
+                  p = os.path.join(r, fn)
+                  with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                      txt = f.read()
+                  m_pkg = re.search(r'^\s*package\s+([\w.]+)\s*;', txt, re.MULTILINE)
+                  cls_name = fn[:-5]
+                  fqcn = f"{m_pkg.group(1)}.{cls_name}" if m_pkg else cls_name
+                  existing_classes[fqcn] = p
+                  if re.search(r'\bclass\s+' + re.escape(cls_name) + r'\s+extends\s+(?:org\.libsdl\.app\.)?SDLActivity\b', txt):
+                      if not fqcn.startswith("com.nfspack."):
+                          sdl_subclasses.append(fqcn)
+
+          # Parse AndroidManifest.xml & build.gradle
           ANDROID_NS = "http://schemas.android.com/apk/res/android"
           ET.register_namespace("android", ANDROID_NS)
           tree = ET.parse(manifest_path)
@@ -280,31 +303,43 @@ jobs:
                   if orig_act_el is not None:
                       break
 
-          if not orig_act_name:
+          candidate = None
+          if orig_act_name:
+              if orig_act_name.startswith("."):
+                  candidate = pkg + orig_act_name
+              elif "." not in orig_act_name:
+                  candidate = pkg + "." + orig_act_name
+              else:
+                  candidate = orig_act_name
+
+          if candidate and candidate in existing_classes:
+              orig_act_fqcn = candidate
+          elif sdl_subclasses:
+              orig_act_fqcn = sdl_subclasses[0]
+          elif "org.libsdl.app.SDLActivity" in existing_classes:
               orig_act_fqcn = "org.libsdl.app.SDLActivity"
-          elif orig_act_name.startswith("."):
-              orig_act_fqcn = pkg + orig_act_name
-          elif "." not in orig_act_name:
-              orig_act_fqcn = pkg + "." + orig_act_name
           else:
-              orig_act_fqcn = orig_act_name
+              orig_act_fqcn = "org.libsdl.app.SDLActivity"
 
-          print("Detected original SDL launcher activity:", orig_act_fqcn)
+          print("Verified SDL base activity:", orig_act_fqcn)
 
-          orig_simple = orig_act_fqcn.split(".")[-1]
-          for r, _, fs in os.walk(os.path.join(main_dir, "java")):
-              if orig_simple + ".java" in fs:
-                  p = os.path.join(r, orig_simple + ".java")
-                  with open(p, "r", encoding="utf-8") as f:
-                      txt = f.read()
-                  new_txt = re.sub(
-                      r'\bpublic\s+final\s+class\s+' + re.escape(orig_simple) + r'\b',
-                      f'public class {orig_simple}',
-                      txt
-                  )
-                  if new_txt != txt:
-                      with open(p, "w", encoding="utf-8") as f:
-                          f.write(new_txt)
+          if orig_act_el is not None and candidate != orig_act_fqcn:
+              orig_act_el.set(f"{{{ANDROID_NS}}}name", orig_act_fqcn)
+
+          # Ensure parent activity class is non-final if local
+          if orig_act_fqcn in existing_classes:
+              p = existing_classes[orig_act_fqcn]
+              orig_simple = orig_act_fqcn.split(".")[-1]
+              with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                  txt = f.read()
+              new_txt = re.sub(
+                  r'\bpublic\s+final\s+class\s+' + re.escape(orig_simple) + r'\b',
+                  f'public class {orig_simple}',
+                  txt
+              )
+              if new_txt != txt:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(new_txt)
 
           # 4. Write NFSDataManager.java
           data_mgr_java = r'''package com.nfspack;
@@ -805,7 +840,7 @@ jobs:
           with open(os.path.join(custom_java_dir, "NFSGameActivity.java"), "w", encoding="utf-8") as f:
               f.write(game_act_java)
 
-          # 7. Write NFSLauncherActivity.java
+          # 7. Write NFSLauncherActivity.java (Java 7+ compatible, zero lambdas)
           launcher_java = r'''package com.nfspack;
 
           import android.app.Activity;
@@ -860,14 +895,14 @@ jobs:
                   sub.setPadding(0, 8, 0, 26);
                   sub.setGravity(Gravity.CENTER);
 
-                  TextView status = new TextView(this);
+                  final TextView status = new TextView(this);
                   status.setText("Checking game files...");
                   status.setTextColor(Color.parseColor("#CFD8DC"));
                   status.setTextSize(14f);
                   status.setPadding(0, 0, 0, 18);
                   status.setGravity(Gravity.CENTER);
 
-                  ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+                  final ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
                   bar.setMax(100);
                   bar.setLayoutParams(new LinearLayout.LayoutParams(
                           LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -880,39 +915,62 @@ jobs:
                   setContentView(root);
 
                   final Handler main = new Handler(Looper.getMainLooper());
-                  new Thread(() -> {
-                      try {
-                          File gameDir = NFSDataManager.prepareGameData(this, (pct, msg) -> main.post(() -> {
-                              bar.setProgress(pct);
-                              status.setText(msg);
-                          }));
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              final File gameDir = NFSDataManager.prepareGameData(
+                                      NFSLauncherActivity.this,
+                                      new NFSDataManager.ProgressListener() {
+                                          @Override
+                                          public void onProgress(final int pct, final String msg) {
+                                              main.post(new Runnable() {
+                                                  @Override
+                                                  public void run() {
+                                                      bar.setProgress(pct);
+                                                      status.setText(msg);
+                                                  }
+                                              });
+                                          }
+                                      }
+                              );
 
-                          if (gameDir == null) {
-                              main.post(() -> {
-                                  bar.setVisibility(View.INVISIBLE);
-                                  status.setText(
-                                      "Native Base APK Ready!\n\n" +
-                                      "Game merge karne ke liye:\n" +
-                                      "1. MT Manager mein yeh APK kholein (View)\n" +
-                                      "2. assets/game/ folder mein NFS II SE ki .zip (fedata + gamedata) ADD karein\n" +
-                                      "3. Compression: Store (Level 0) + Auto-Sign ON karke install karein."
-                                  );
+                              if (gameDir == null) {
+                                  main.post(new Runnable() {
+                                      @Override
+                                      public void run() {
+                                          bar.setVisibility(View.INVISIBLE);
+                                          status.setText(
+                                              "Native Base APK Ready!\n\n" +
+                                              "Game merge karne ke liye:\n" +
+                                              "1. MT Manager mein yeh APK kholein (View)\n" +
+                                              "2. assets/game/ folder mein NFS II SE ki .zip (fedata + gamedata) ADD karein\n" +
+                                              "3. Compression: Store (Level 0) + Auto-Sign ON karke install karein."
+                                          );
+                                      }
+                                  });
+                                  return;
+                              }
+
+                              main.post(new Runnable() {
+                                  @Override
+                                  public void run() {
+                                      Intent i = new Intent(NFSLauncherActivity.this, NFSGameActivity.class);
+                                      i.putExtra("nfs_data_dir", gameDir.getAbsolutePath());
+                                      startActivity(i);
+                                      finish();
+                                  }
                               });
-                              return;
+                          } catch (Throwable t) {
+                              final String err = t.getMessage() != null ? t.getMessage() : "Game setup error.";
+                              main.post(new Runnable() {
+                                  @Override
+                                  public void run() {
+                                      bar.setVisibility(View.INVISIBLE);
+                                      status.setText("Error: " + err);
+                                  }
+                              });
                           }
-
-                          main.post(() -> {
-                              Intent i = new Intent(NFSLauncherActivity.this, NFSGameActivity.class);
-                              i.putExtra("nfs_data_dir", gameDir.getAbsolutePath());
-                              startActivity(i);
-                              finish();
-                          });
-                      } catch (Throwable t) {
-                          String err = t.getMessage() != null ? t.getMessage() : "Game setup error.";
-                          main.post(() -> {
-                              bar.setVisibility(View.INVISIBLE);
-                              status.setText("Error: " + err);
-                          });
                       }
                   }).start();
               }
