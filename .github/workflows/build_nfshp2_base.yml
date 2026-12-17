@@ -49,8 +49,6 @@ jobs:
           WRAPPER="NFSIISE/src/Android/gradle/wrapper/gradle-wrapper.properties"
           CHOSEN_JAVA="$JAVA_HOME_17_X64"
           if [ -f "$WRAPPER" ]; then
-            echo "Gradle wrapper:"
-            cat "$WRAPPER"
             if grep -qE "gradle-(6\.|7\.[0-2]\.)" "$WRAPPER"; then
               [ -n "$JAVA_HOME_11_X64" ] && CHOSEN_JAVA="$JAVA_HOME_11_X64"
             fi
@@ -61,7 +59,6 @@ jobs:
           GRADLE_FILE="NFSIISE/src/Android/app/build.gradle"
           REQ_NDK=$(grep -oP 'ndkVersion\s+["'\'']\K[0-9.]+' "$GRADLE_FILE" 2>/dev/null | head -n 1 || true)
           if [ -n "$REQ_NDK" ]; then
-            echo "Required NDK from build.gradle: $REQ_NDK"
             if [ ! -d "$ANDROID_HOME/ndk/$REQ_NDK" ] && [ -n "$SDKMGR" ]; then
               "$SDKMGR" "ndk;$REQ_NDK"
             fi
@@ -78,107 +75,16 @@ jobs:
           echo "Selected JAVA_HOME: $CHOSEN_JAVA"
           echo "Selected ANDROID_NDK_HOME: $NDK_DIR"
 
-      - name: 5. Inject Auto-Extractor, Lowercase Fix, Native Data Hook & Advance NFS Touch HUD
+      - name: 5. Patch Native C/C++ Data Path & NDK Headers (Before Compile)
         run: |
           python3 - << 'PYEOF'
-          import os, re, shutil
-          import xml.etree.ElementTree as ET
+          import os, re
 
-          repo_root = "NFSIISE"
-          android_dir = os.path.join(repo_root, "src/Android")
-          sdl_android_dir = os.path.join(
-              os.environ.get("GITHUB_WORKSPACE", "."),
-              f"SDL2-{os.environ.get('SDL2_VER', '2.30.9')}",
-              "android-project"
-          )
-
-          def find_first(base, filename, must_contain=None):
-              if not os.path.isdir(base):
-                  return None
-              for r, _, fs in os.walk(base):
-                  if "jni/SDL" in r.replace("\\", "/"):
-                      continue
-                  if filename in fs:
-                      p = os.path.join(r, filename)
-                      if must_contain:
-                          with open(p, "r", encoding="utf-8", errors="ignore") as f:
-                              if must_contain not in f.read():
-                                  continue
-                      return p
-              return None
-
-          manifest_path = find_first(android_dir, "AndroidManifest.xml")
-          gradle_path = find_first(android_dir, "build.gradle", "android {") or find_first(android_dir, "build.gradle")
-
-          if not manifest_path:
-              sdl_manifest = find_first(sdl_android_dir, "AndroidManifest.xml")
-              if not sdl_manifest:
-                  raise RuntimeError("AndroidManifest.xml na NFSIISE mein mili na SDL2 template mein!")
-              target_main = os.path.join(android_dir, "app/src/main")
-              os.makedirs(target_main, exist_ok=True)
-              shutil.copy2(sdl_manifest, os.path.join(target_main, "AndroidManifest.xml"))
-
-              sdl_java = os.path.join(os.path.dirname(sdl_manifest), "java")
-              dst_java = os.path.join(target_main, "java")
-              if os.path.isdir(sdl_java):
-                  for r, _, fs in os.walk(sdl_java):
-                      rel = os.path.relpath(r, sdl_java)
-                      out_sub = dst_java if rel == "." else os.path.join(dst_java, rel)
-                      os.makedirs(out_sub, exist_ok=True)
-                      for fn in fs:
-                          src_f = os.path.join(r, fn)
-                          dst_f = os.path.join(out_sub, fn)
-                          if not os.path.exists(dst_f):
-                              shutil.copy2(src_f, dst_f)
-
-              manifest_path = os.path.join(target_main, "AndroidManifest.xml")
-              print("Copied AndroidManifest.xml & missing SDL Java from SDL2 template.")
-
-          if not gradle_path:
-              sdl_gradle = find_first(sdl_android_dir, "build.gradle", "android {")
-              if sdl_gradle:
-                  target_app = os.path.join(android_dir, "app")
-                  os.makedirs(target_app, exist_ok=True)
-                  shutil.copy2(sdl_gradle, os.path.join(target_app, "build.gradle"))
-                  gradle_path = os.path.join(target_app, "build.gradle")
-                  print("Copied app/build.gradle from SDL2 template.")
-
-          main_dir = os.path.dirname(manifest_path)
-          assets_game = os.path.join(main_dir, "assets/game")
-          assets_defaults = os.path.join(main_dir, "assets/defaults")
-          custom_java_dir = os.path.join(main_dir, "java/com/nfspack")
-
-          print("Using Manifest:", manifest_path)
-          print("Using Gradle:", gradle_path)
-
-          os.makedirs(assets_game, exist_ok=True)
-          os.makedirs(assets_defaults, exist_ok=True)
-          os.makedirs(custom_java_dir, exist_ok=True)
-
-          # 1. Copy default config template & placeholder into APK assets
-          conf_tpl = os.path.join(repo_root, "Need For Speed II SE/nfs2se.conf.template")
-          if os.path.isfile(conf_tpl):
-              shutil.copy2(conf_tpl, os.path.join(assets_defaults, "nfs2se.conf"))
-              print("Bundled default nfs2se.conf")
-
-          inst_win = os.path.join(repo_root, "Need For Speed II SE/install.win")
-          if os.path.isfile(inst_win):
-              shutil.copy2(inst_win, os.path.join(assets_defaults, "install.win"))
-              print("Bundled default install.win")
-
-          with open(os.path.join(assets_game, "PUT_NFS2SE_ZIP_HERE.txt"), "w", encoding="utf-8") as f:
-              f.write(
-                  "MT Manager mein yeh APK kholein (View).\n"
-                  "Is 'assets/game/' folder mein apni Need for Speed II SE ki .zip (fedata + gamedata) ADD karein.\n"
-                  "Compression Level: Store (Level 0) + Auto-Sign ON -> OK.\n"
-              )
-
-          # 2. Patch NFSIISE C/C++ source safely WITHOUT ever putting #include above #define _GNU_SOURCE
-          src_dir = os.path.join(repo_root, "src")
-          sdl_skip = os.path.abspath(os.path.join(repo_root, "src/Android/app/jni/SDL"))
+          src_dir = "NFSIISE/src"
+          sdl_skip = os.path.abspath("NFSIISE/src/Android/app/jni/SDL")
           patched_c = 0
 
-          for root, dirs, files in os.walk(src_dir):
+          for root, _, files in os.walk(src_dir):
               if os.path.abspath(root).startswith(sdl_skip):
                   continue
               for fn in files:
@@ -191,6 +97,8 @@ jobs:
                   orig_code = code
                   needs_stdlib = False
                   needs_unistd = False
+                  needs_string = False
+                  add_chdir_helper = False
                   needs_sched = any(tok in code for tok in ("cpu_set_t", "CPU_ZERO", "CPU_SET", "sched_setaffinity"))
 
                   if '"/sdcard/NFSIISE"' in code or '"/storage/emulated/0/NFSIISE"' in code:
@@ -211,8 +119,17 @@ jobs:
                       )
                       needs_stdlib = True
 
+                  # Redirect any chdir() targeting an NFSIISE path to NFSIISE_DATA_DIR on Android
+                  if fn.endswith((".c", ".cpp")) and re.search(r'\bchdir\s*\(', code):
+                      code = re.sub(r'\bchdir\s*\(', 'nfs_android_chdir(', code)
+                      add_chdir_helper = True
+                      needs_stdlib = True
+                      needs_unistd = True
+                      needs_string = True
+
+                  # Ensure main / SDL_main switches working directory to NFSIISE_DATA_DIR immediately
                   m_main = re.search(r'(\bint\s+(?:SDL_)?main\s*\([^)]*\)\s*\{)', code)
-                  if m_main and "NFSIISE_DATA_DIR" not in code[m_main.end(1):m_main.end(1)+220]:
+                  if m_main and "NFSIISE_DATA_DIR" not in code[m_main.end(1):m_main.end(1)+240]:
                       inject = (
                           '\n#ifdef __ANDROID__\n'
                           '    if (getenv("NFSIISE_DATA_DIR")) { chdir(getenv("NFSIISE_DATA_DIR")); }\n'
@@ -225,20 +142,39 @@ jobs:
                   extra_hdrs = []
                   if needs_stdlib and "<stdlib.h>" not in code and "<cstdlib>" not in code:
                       extra_hdrs.append("#include <stdlib.h>")
+                  if needs_string and "<string.h>" not in code and "<cstring>" not in code:
+                      extra_hdrs.append("#include <string.h>")
                   if needs_unistd and "<unistd.h>" not in code:
                       extra_hdrs.append("#include <unistd.h>")
                   if needs_sched and "<sched.h>" not in code:
                       extra_hdrs.append("#include <sched.h>")
 
-                  if extra_hdrs:
-                      hdr_block = "\n".join(extra_hdrs) + "\n"
+                  helper_block = ""
+                  if add_chdir_helper:
+                      helper_block = (
+                          "\n#ifdef __ANDROID__\n"
+                          "#include <stdlib.h>\n"
+                          "#include <string.h>\n"
+                          "#include <unistd.h>\n"
+                          "static int nfs_android_chdir(const char *p) {\n"
+                          "    const char *ov = getenv(\"NFSIISE_DATA_DIR\");\n"
+                          "    if (ov && p && strstr(p, \"NFSIISE\") != NULL) return chdir(ov);\n"
+                          "    return chdir(p);\n"
+                          "}\n"
+                          "#else\n"
+                          "#define nfs_android_chdir chdir\n"
+                          "#endif\n"
+                      )
+
+                  if extra_hdrs or helper_block:
+                      insert_txt = ("\n".join(extra_hdrs) + "\n" if extra_hdrs else "") + helper_block
                       m_inc = re.search(r'^[ \t]*#\s*include\b[^\n]*\n', code, re.MULTILINE)
                       if m_inc:
-                          code = code[:m_inc.end()] + hdr_block + code[m_inc.end():]
+                          code = code[:m_inc.end()] + insert_txt + code[m_inc.end():]
                       else:
-                          code = hdr_block + code
+                          code = insert_txt + code
 
-                  # Guarantee _GNU_SOURCE is at LINE 1 BEFORE every #include if sched/cpu_set is used
+                  # Guarantee _GNU_SOURCE stays on LINE 1 before every #include
                   if needs_sched:
                       gnu_val = " 1" if re.search(r'^\s*#\s*define\s+_GNU_SOURCE\s+1\b', code, re.MULTILINE) else ""
                       code = f"#ifndef _GNU_SOURCE\n#define _GNU_SOURCE{gnu_val}\n#endif\n" + code
@@ -250,8 +186,82 @@ jobs:
                       print("Patched native C/C++ file:", fpath)
 
           print("Total C/C++ files patched:", patched_c)
+          PYEOF
 
-          # 3. Discover real Java classes & verify SDLActivity subclass
+      - name: 6. Generate Real Android Project & Compile Native .so via Official compile_nfs
+        run: |
+          cd NFSIISE
+          chmod +x compile_nfs
+          echo "--- Running official ./compile_nfs android ---"
+          ./compile_nfs android
+          echo "--- Generated Android project files ---"
+          find src/Android -maxdepth 5 -not -path "*/build/*" -not -path "*/.gradle/*" -not -path "*/jni/SDL/*"
+
+      - name: 7. Inject Auto-Extractor, Default Files & Advance NFS Touch HUD into Real Manifest
+        run: |
+          python3 - << 'PYEOF'
+          import os, re, shutil, glob
+          import xml.etree.ElementTree as ET
+
+          repo_root = "NFSIISE"
+          android_dir = os.path.join(repo_root, "src/Android")
+
+          def find_real_file(base, filename, must_contain=None):
+              for r, dirs, fs in os.walk(base):
+                  dirs[:] = [d for d in dirs if d not in ("build", ".gradle", "SDL")]
+                  if filename in fs:
+                      p = os.path.join(r, filename)
+                      if must_contain:
+                          with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                              if must_contain not in f.read():
+                                  continue
+                      return p
+              return None
+
+          manifest_path = find_real_file(android_dir, "AndroidManifest.xml")
+          gradle_path = find_real_file(android_dir, "build.gradle", "android {") or find_real_file(android_dir, "build.gradle")
+
+          if not manifest_path:
+              raise RuntimeError("compile_nfs ke baad bhi AndroidManifest.xml nahi mili!")
+
+          main_dir = os.path.dirname(manifest_path)
+          assets_game = os.path.join(main_dir, "assets/game")
+          assets_defaults = os.path.join(main_dir, "assets/defaults")
+          custom_java_dir = os.path.join(main_dir, "java/com/nfspack")
+
+          print("Patching REAL Manifest:", manifest_path)
+          print("Using Gradle:", gradle_path)
+
+          os.makedirs(assets_game, exist_ok=True)
+          os.makedirs(assets_defaults, exist_ok=True)
+          os.makedirs(custom_java_dir, exist_ok=True)
+
+          # 1. Bundle default config, install.win, and all text.* files into assets/defaults/
+          nfs_data_src = os.path.join(repo_root, "Need For Speed II SE")
+          conf_tpl = os.path.join(nfs_data_src, "nfs2se.conf.template")
+          if os.path.isfile(conf_tpl):
+              shutil.copy2(conf_tpl, os.path.join(assets_defaults, "nfs2se.conf"))
+              print("Bundled default nfs2se.conf")
+
+          inst_win = os.path.join(nfs_data_src, "install.win")
+          if os.path.isfile(inst_win):
+              shutil.copy2(inst_win, os.path.join(assets_defaults, "install.win"))
+              print("Bundled default install.win")
+
+          for txt_f in glob.glob(os.path.join(nfs_data_src, "text.*")):
+              if os.path.isfile(txt_f):
+                  bn = os.path.basename(txt_f).lower()
+                  shutil.copy2(txt_f, os.path.join(assets_defaults, bn))
+                  print("Bundled default text file:", bn)
+
+          with open(os.path.join(assets_game, "PUT_NFS2SE_ZIP_HERE.txt"), "w", encoding="utf-8") as f:
+              f.write(
+                  "MT Manager mein yeh APK kholein (View).\n"
+                  "Is 'assets/game/' folder mein apni Need for Speed II SE ki .zip (fedata + gamedata) ADD karein.\n"
+                  "Compression Level: Store (Level 0) + Auto-Sign ON -> OK.\n"
+              )
+
+          # 2. Discover real Java classes & verify original SDLActivity subclass
           java_root = os.path.join(main_dir, "java")
           existing_classes = {}
           sdl_subclasses = []
@@ -270,7 +280,7 @@ jobs:
                       if not fqcn.startswith("com.nfspack."):
                           sdl_subclasses.append(fqcn)
 
-          # Parse AndroidManifest.xml & build.gradle
+          # 3. Parse REAL AndroidManifest.xml
           ANDROID_NS = "http://schemas.android.com/apk/res/android"
           ET.register_namespace("android", ANDROID_NS)
           tree = ET.parse(manifest_path)
@@ -286,7 +296,7 @@ jobs:
           if not pkg:
               m_ns = re.search(r'namespace\s+["\']([^"\']+)["\']', gradle_txt) or \
                      re.search(r'applicationId\s+["\']([^"\']+)["\']', gradle_txt)
-              pkg = m_ns.group(1) if m_ns else "org.libsdl.app"
+              pkg = m_ns.group(1) if m_ns else "org.zaps166.NFSIISE"
 
           orig_act_el = None
           orig_act_name = None
@@ -316,17 +326,12 @@ jobs:
               orig_act_fqcn = candidate
           elif sdl_subclasses:
               orig_act_fqcn = sdl_subclasses[0]
-          elif "org.libsdl.app.SDLActivity" in existing_classes:
-              orig_act_fqcn = "org.libsdl.app.SDLActivity"
           else:
               orig_act_fqcn = "org.libsdl.app.SDLActivity"
 
-          print("Verified SDL base activity:", orig_act_fqcn)
+          print("Verified original SDL activity:", orig_act_fqcn)
 
-          if orig_act_el is not None and candidate != orig_act_fqcn:
-              orig_act_el.set(f"{{{ANDROID_NS}}}name", orig_act_fqcn)
-
-          # Ensure parent activity class is non-final if local
+          # Make original activity class non-final if local
           if orig_act_fqcn in existing_classes:
               p = existing_classes[orig_act_fqcn]
               orig_simple = orig_act_fqcn.split(".")[-1]
@@ -406,6 +411,7 @@ jobs:
                   if (zipAsset == null) {
                       File sdcardDir = new File("/sdcard/NFSIISE");
                       if (hasValidGameData(sdcardDir)) {
+                          ensureDefaultFiles(ctx, sdcardDir);
                           applyEnv(sdcardDir);
                           return sdcardDir;
                       }
@@ -469,7 +475,7 @@ jobs:
                   File gameDataDir = findDirNamed(stageDir, "gamedata");
                   if (gameDataDir == null || !new File(gameDataDir.getParentFile(), "fedata").isDirectory()) {
                       deleteRec(stageDir);
-                      throw new IOException("ZIP ke andar 'fedata' aur 'gamedata' folders nahi mile! Sahi NFS II SE game files zip karein.");
+                      throw new IOException("ZIP ke andar 'fedata' aur 'gamedata' folders nahi mile! Sahi NFS II SE files zip karein.");
                   }
 
                   File gameRoot = gameDataDir.getParentFile();
@@ -478,7 +484,7 @@ jobs:
                   }
                   deleteRec(stageDir);
 
-                  if (listener != null) listener.onProgress(98, "Configuring nfs2se.conf...");
+                  if (listener != null) listener.onProgress(98, "Configuring nfs2se.conf & text files...");
                   ensureDefaultFiles(ctx, targetDir);
                   new File(targetDir, MARKER).createNewFile();
                   applyEnv(targetDir);
@@ -487,14 +493,17 @@ jobs:
               }
 
               private static void ensureDefaultFiles(Context ctx, File targetDir) {
-                  File conf = new File(targetDir, "nfs2se.conf");
-                  if (!conf.exists()) {
-                      copyAssetSafe(ctx, "defaults/nfs2se.conf", conf);
-                  }
-                  File inst = new File(targetDir, "install.win");
-                  if (!inst.exists()) {
-                      copyAssetSafe(ctx, "defaults/install.win", inst);
-                  }
+                  try {
+                      String[] defaults = ctx.getAssets().list("defaults");
+                      if (defaults != null) {
+                          for (String name : defaults) {
+                              File dest = new File(targetDir, name);
+                              if (!dest.exists()) {
+                                  copyAssetSafe(ctx, "defaults/" + name, dest);
+                              }
+                          }
+                      }
+                  } catch (IOException ignored) {}
               }
 
               private static void copyAssetSafe(Context ctx, String assetPath, File dest) {
@@ -840,7 +849,7 @@ jobs:
           with open(os.path.join(custom_java_dir, "NFSGameActivity.java"), "w", encoding="utf-8") as f:
               f.write(game_act_java)
 
-          # 7. Write NFSLauncherActivity.java (Java 7+ compatible, zero lambdas)
+          # 7. Write NFSLauncherActivity.java
           launcher_java = r'''package com.nfspack;
 
           import android.app.Activity;
@@ -979,12 +988,19 @@ jobs:
           with open(os.path.join(custom_java_dir, "NFSLauncherActivity.java"), "w", encoding="utf-8") as f:
               f.write(launcher_java)
 
-          # 8. Register NFSLauncherActivity & NFSGameActivity in AndroidManifest.xml
+          # 8. Register NFSLauncherActivity & NFSGameActivity in REAL AndroidManifest.xml
           if app_el is not None:
               app_el.set(f"{{{ANDROID_NS}}}label", "NFS II SE")
 
+              # Avoid duplicate entries if re-run
+              for act in list(app_el.findall("activity")):
+                  nm = act.get(f"{{{ANDROID_NS}}}name", "")
+                  if nm in ("com.nfspack.NFSLauncherActivity", "com.nfspack.NFSGameActivity"):
+                      app_el.remove(act)
+
               launch_act = ET.SubElement(app_el, "activity", {
                   f"{{{ANDROID_NS}}}name": "com.nfspack.NFSLauncherActivity",
+                  f"{{{ANDROID_NS}}}label": "NFS II SE",
                   f"{{{ANDROID_NS}}}exported": "true",
                   f"{{{ANDROID_NS}}}screenOrientation": "sensorLandscape",
                   f"{{{ANDROID_NS}}}theme": "@android:style/Theme.Black.NoTitleBar.Fullscreen"
@@ -1008,7 +1024,7 @@ jobs:
               ET.SubElement(app_el, "activity", game_attrs)
 
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
-          print("Patched AndroidManifest.xml cleanly.")
+          print("Patched REAL AndroidManifest.xml cleanly.")
 
           # 9. Ensure noCompress "zip" in app/build.gradle
           if gradle_path and os.path.isfile(gradle_path) and "noCompress" not in gradle_txt:
@@ -1022,28 +1038,19 @@ jobs:
               print("Added noCompress 'zip' to build.gradle")
           PYEOF
 
-      - name: 6. Compile Native ARM (armeabi-v7a) APK via Official compile_nfs
+      - name: 8. Rebuild Patched APK via Gradle, Sign & Verify Launchable Activity
         run: |
-          cd NFSIISE
-          chmod +x compile_nfs
-          echo "--- Running official ./compile_nfs android ---"
-          ./compile_nfs android || true
+          cd NFSIISE/src/Android
+          rm -rf app/build/outputs/apk
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon || ./gradlew assembleDebug --no-daemon
 
-          RAW_APK=$(find src/Android/app/build/outputs/apk -name "*.apk" 2>/dev/null | head -n 1 || true)
+          RAW_APK=$(find app/build/outputs/apk -name "*.apk" 2>/dev/null | head -n 1 || true)
           if [ -z "$RAW_APK" ]; then
-            echo "--- Running Gradle fallback assemble ---"
-            cd src/Android
-            chmod +x gradlew
-            ./gradlew assembleRelease --no-daemon || ./gradlew assembleDebug --no-daemon
-            cd "$GITHUB_WORKSPACE/NFSIISE"
-            RAW_APK=$(find src/Android/app/build/outputs/apk -name "*.apk" 2>/dev/null | head -n 1 || true)
-          fi
-
-          if [ -z "$RAW_APK" ]; then
-            echo "ERROR: Native APK compile nahi hui! Logs check karein."
+            echo "ERROR: Patched APK compile nahi hui!"
             exit 1
           fi
-          echo "Built raw native APK: $RAW_APK"
+          echo "Built patched native APK: $RAW_APK"
 
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
           keytool -genkeypair -v -keystore release.keystore -alias nfs2se \
@@ -1057,13 +1064,22 @@ jobs:
             --out "$GITHUB_WORKSPACE/NFS2SE_Native_Base_MTManager.apk" "$GITHUB_WORKSPACE/aligned.apk"
 
           "$BUILD_TOOLS/apksigner" verify --verbose "$GITHUB_WORKSPACE/NFS2SE_Native_Base_MTManager.apk"
-          echo "--- Verifying Native .so & Assets inside APK ---"
+
+          echo "--- STRICT MANIFEST VERIFICATION ---"
+          BADGING=$("$BUILD_TOOLS/aapt2" dump badging "$GITHUB_WORKSPACE/NFS2SE_Native_Base_MTManager.apk")
+          echo "$BADGING" | grep -E "package:|application-label|launchable-activity"
+          if ! echo "$BADGING" | grep -q "com.nfspack.NFSLauncherActivity"; then
+            echo "ERROR: Final APK mein com.nfspack.NFSLauncherActivity launchable-activity nahi hai!"
+            exit 1
+          fi
+
+          echo "--- VERIFYING NATIVE .so & ASSETS ---"
           unzip -l "$GITHUB_WORKSPACE/NFS2SE_Native_Base_MTManager.apk" | grep -E "lib/armeabi-v7a/.*\.so|assets/(game|defaults)/"
           ls -lh "$GITHUB_WORKSPACE/NFS2SE_Native_Base_MTManager.apk"
 
-      - name: 7. Publish True Native Base APK to GitHub Releases
+      - name: 9. Publish Verified Native Base APK to GitHub Releases
         run: |
           gh release delete nfs2se-native-base --yes || true
           gh release create nfs2se-native-base "$GITHUB_WORKSPACE/NFS2SE_Native_Base_MTManager.apk" \
-            --title "NFS II SE - True Native Android Base APK (~5-10 MB)" \
-            --notes "100% Native NDK + SDL2 + GLES2 build with Advance NFS Touch HUD. Open in MT Manager -> assets/game/ -> Add NFS II SE .zip (fedata + gamedata) in Store (Level 0) mode -> Auto-Sign -> Install."
+            --title "NFS II SE - True Native Android Base APK (Verified)" \
+            --notes "Verified NFSLauncherActivity + Touch HUD. Open in MT Manager -> assets/game/ -> Add nfs2se.zip (Store / Level 0) -> Auto-Sign -> Install."
